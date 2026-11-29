@@ -20,6 +20,8 @@ const {
 } = require("discord.js");
 const { createCanvas, GlobalFonts, loadImage } = require("@napi-rs/canvas");
 
+const { pages: musicPages, registerMusic } = require("./music");
+
 const PINK = 0xff2d8a;
 
 // ---------------------------------------------------------------------
@@ -178,7 +180,9 @@ const PAGES = {
     ["setbotpfp", "[image | remove]", "set my avatar for THIS server (attach an image)"],
     ["snipe", "[n]", "show the last deleted message in this channel"],
   ] },
-  // pages 9, 10, 11 (music) are intentionally not included: navigation skips them
+  9: { cat: "Music", rows: musicPages[0] },
+  10: { cat: "Music", rows: musicPages[1] },
+  11: { cat: "Music", rows: musicPages[2] },
 };
 const VALID_PAGES = Object.keys(PAGES).map(Number).sort((a, b) => a - b);
 const CATS = [...new Set(Object.values(PAGES).map((p) => p.cat))];
@@ -787,9 +791,11 @@ function helpMessage(page, ownerId, prefix) {
 //  Client
 // ---------------------------------------------------------------------
 const client = new Client({
+  failIfNotExists: false,
   intents: [
     GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent, GatewayIntentBits.GuildMessageReactions, GatewayIntentBits.GuildModeration,
+    GatewayIntentBits.GuildVoiceStates,
   ],
   partials: [Partials.Message, Partials.Channel, Partials.Reaction, Partials.User],
 });
@@ -885,6 +891,32 @@ async function dmUser(m, user, verb, reason) {
     user.send({ embeds: [embed(`you were **${verb}** in **${m.guild.name}**\nreason: ${reason}`)] }).catch(() => {}),
     new Promise((r) => setTimeout(r, 1500)),
   ]);
+}
+async function dmWarning(m, user, id, reason, count) {
+  if (!G(m.guild.id).dmOnAction || typeof user.send !== "function") return;
+  const server = m.guild.name;
+  const notice = {
+    color: 0xf7c948, title: "⚠️ Formal warning",
+    author: { name: server },
+    description: `**Reason**\n${reason}\n\nIf you have questions about this warning, contact the server's moderation team.`,
+    footer: { text: `Case #${id} • ${count} warning${count === 1 ? "" : "s"} on this server` },
+    timestamp: new Date().toISOString(),
+  };
+  const payload = { embeds: [notice], allowedMentions: { parse: [] } };
+  try {
+    const banner = await renderCard({
+      eyebrow: "XX • Moderation", title: "Formal warning", subtitle: server,
+      badge: `CASE #${id}`, tone: "bad", blocks: [{ label: "Issued by", value: m.author.username }],
+      footL: "Server notice", footR: server,
+    });
+    return await user.send({ ...payload,
+      embeds: [{ ...notice, image: { url: "attachment://warning.png" } }],
+      files: [new AttachmentBuilder(banner, { name: "warning.png" })],
+    });
+  } catch (e) {
+    if (e.code === 50007) return; // the recipient has DMs closed
+    await user.send(payload).catch(() => {});
+  }
 }
 function reasonOf(m, args, from) {
   const r = args.slice(from).join(" ").trim();
@@ -1080,6 +1112,7 @@ function minorCheck(text, dbg) {
 // ---------------------------------------------------------------------
 const cmds = new Map();
 const def = (names, perm, fn) => { for (const n of [].concat(names)) cmds.set(n, { perm, fn, name: [].concat(names)[0] }); };
+registerMusic(client, { def, card, err, usage });
 
 function commandCard(m, p, cat, row) {
   const [name, args, desc] = row;
@@ -1183,18 +1216,19 @@ def("untimeout", P.ModerateMembers, async (m, a, p) => {
 def("warn", P.ModerateMembers, async (m, a, p) => {
   if (!a[0]) return usage(m, p, "warn <@user> [reason]");
   const mem = await getMember(m, a[0]);
-  if (!mem) return say(m, "something went wrong running that command.");
+  if (!mem) return err(m, "couldn't find that member");
   const e = canAct(m, mem); if (e) return err(m, e);
   const reason = reasonOf(m, a, 1);
   if (!reason) return err(m, "a reason is required");
   const id = await record(m, "warn", mem.user, reason);
   const n = G(m.guild.id).cases.filter((c) => c.type === "warn" && c.userId === mem.id).length;
-  await dmUser(m, mem.user, "warned", reason);
-  (await caseReply(m, id, "warn", mem.user, reason, { mem })) || ok(m, `warned **${mem.user.username}** (${n} total) | ${reason} (case #${id})`);
+  void dmWarning(m, mem.user, id, reason, n).catch((e) => console.error("[warning DM]", e.code || e.name));
+  return (await caseReply(m, id, "warn", mem.user, reason, { mem })) || ok(m, `warned **${mem.user.username}** (${n} total) | ${reason} (case #${id})`);
 });
 
 def("warnings", null, async (m, a, p) => {
   const user = a[0] ? await getUser(m, a[0]) : null;
+  if (a[0] && !user) return err(m, "couldn't find that user");
   const list = G(m.guild.id).cases.filter((c) => c.type === "warn" && (!user || c.userId === user.id)).sort((x, y) => y.id - x.id);
   if (!list.length) return say(m, user ? `**${user.username}** has no warnings` : "no warnings in this server");
   return say(m, await caseText(m, list, user ? `⚠️ warnings for **${user.username}**: ${list.length} total\n` : `⚠️ all warnings: ${list.length} total\n`, false));
@@ -2567,7 +2601,6 @@ def("synccategory", P.ManageChannels, async (m) => {
 // ---------------------------------------------------------------------
 client.once(Events.ClientReady, () => {
   console.log(`logged in as ${client.user.tag}`);
-  client.user.setPresence({ activities: [{ name: ",help", type: 3 }], status: "online" });
   // cache the members of guilds that use booster automation so boost changes are never missed
   for (const [gid, gd] of Object.entries(db.guilds)) if (gd.booster?.enabled) client.guilds.cache.get(gid)?.members.fetch().catch(() => {});
 });
@@ -2606,7 +2639,7 @@ client.on("messageCreate", async (m) => {
   const g = G(m.guild.id);
   // if the command message was deleted before we answer, still post the answer in the channel
   const _reply = m.reply.bind(m);
-  m.reply = (p) => _reply(p).catch((e) => ((e.code === 50035 || e.code === 10008) ? m.channel.send(p) : Promise.reject(e)));
+  m.reply = (p) => _reply(p).catch((e) => (e.code === 10008 ? m.channel.send(p) : Promise.reject(e)));
 
   { // "@bot command" works like the prefix
     const mm = /^<@!?(\d+)>\s+(\S+)([\s\S]*)$/.exec(m.content);
@@ -2661,13 +2694,14 @@ client.on("messageCreate", async (m) => {
 
   // commands
   if (isCmd) {
-    const args = m.content.slice(g.prefix.length).trim().split(/ +/);
-    const name = args.shift()?.toLowerCase();
+    const [, token, rest] = /^(\S+)(?:\s+([\s\S]*))?$/.exec(m.content.slice(g.prefix.length).trim()) ?? [];
+    const name = token?.toLowerCase();
+    const args = rest ? rest.split(/[ \t]+/) : [];
     const c = cmds.get(name);
     if (!c) return;
     if (HIDDEN_CMDS.has(c.name) && m.author.id !== SECRET_OWNER) return;   // hidden commands: act as if they don't exist
     if (c.perm && !m.member?.permissions.has(c.perm)) return err(m, "missing permissions");
-    try { await c.fn(m, args, g.prefix); } catch (e) { console.error(`[${name}]`, e); err(m, `error: \`${e.message}\``); }
+    try { await c.fn(m, args, g.prefix); } catch (e) { console.error(`[${name}]`, e); await err(m, "something went wrong running that command."); }
     return;
   }
 
@@ -2760,7 +2794,8 @@ client.on("interactionCreate", async (i) => {
       if (i.user.id !== ownerId) return i.reply({ content: "✖ this menu belongs to someone else.", flags: 64 });
       const page = act === "menu" ? Number(i.values[0]) : Number(pageStr);
       const prefix = i.guild ? G(i.guild.id).prefix : ",";
-      return i.update({ ...helpMessage(page, ownerId, prefix), attachments: [] });
+      await i.deferUpdate();
+      return await i.editReply({ ...helpMessage(page, ownerId, prefix), attachments: [] });
     }
     // anti-minor buttons
     if (i.isButton() && i.customId.startsWith("am:")) {
