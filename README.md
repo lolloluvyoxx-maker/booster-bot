@@ -16,4 +16,18 @@ Use Node.js 22.12 or newer and install FFmpeg so `ffmpeg` is on the process's PA
 
 Discord audio attachments work by default. To allow direct audio from a server you trust, set `MUSIC_AUDIO_HOSTS` to its exact hostname, or use a comma separated list. For example, `MUSIC_AUDIO_HOSTS=audio.example.com,media.example.org`. The hosts must serve the audio over HTTPS without redirects. Links to pages such as YouTube or Spotify and external playlists are unsupported.
 
-Run `npm test` to verify the audio decoding path and command registration locally. The tests need FFmpeg and do not require a Discord bot token.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:5bb44ca39eff4318f2c2e6207fa0386f473b0ee91b14686b7c2bc8c0de9934f7 -->
+
+Run `npm test` to verify command dispatch, moderation imports and its OCR, XP imports, welcome delivery and the audio decoding path locally. The tests need FFmpeg and use simulated Discord data; no Discord bot token is needed.
+
+## Moderation and level imports
+
+- Reply to another bot's moderation leaderboard or attach its screenshot with `,modread` (also `,modstats read` or `,mod read`). A message link works if you can view the source channel and read its history. An example text row is `<@USER_ID> — 42 actions | ban 10 | warn 9`. Reimporting a moderator replaces their imported total. Local case records and live audit events are counted separately; import a baseline that does not overlap the actions you already count locally. Use `,modread set <@user> <count>` for a manual correction. Imports require both **Moderate Members** and **Manage Server**. Live audit updates require **View Audit Log** for the bot.
+- Reply to a leaderboard message with `,lbread` to preview an XP import. Paste one row per member, for example `<@USER_ID> | total XP 450` or `<@USER_ID> | level 2 | progress 30`. A Discord message link, embed fields and an attached UTF-8 `.txt` file with those rows are supported. Use `,lbread apply` with that source to write the recognized values. For a screenshot in the bot's leaderboard layout, preview with `,lbread`, check the generated text file, then attach it to `,lbread apply`. Raw screenshots never write XP.
+- `,lbread roles` previews members who have a configured level reward role but no saved XP. `,lbread roles apply` seeds the minimum XP for their highest configured role. Existing XP stays intact in this mode. `,lbread export` downloads a CSV of all non-bot members, including tracked XP and the highest configured level role they actually hold. An empty XP field means the bot has no tracked total for that member. Import and export require **Manage Server**; imports write XP without editing Discord roles.
+- To set up `,pingonjoin`, add the target with `,pingonjoin channel #welcome`, then enable it with `,pingonjoin on`. Run `,pingonjoin test` to see which channels delivered a welcome, which used text because the card was unavailable, and whether ghost ping cleanup failed. The bot needs the privileged **Server Members Intent** to receive join events and permission to send messages in the welcome channel. It needs **Attach Files** there to include a card.
+
+
+<!-- /coderabbit-ai-generated:v1 -->

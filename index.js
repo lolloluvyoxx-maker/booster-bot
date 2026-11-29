@@ -22,6 +22,8 @@ const { createCanvas, GlobalFonts, loadImage } = require("@napi-rs/canvas");
 
 const { pages: musicPages, registerMusic } = require("./music");
 
+const { count, MOD_KINDS: MS_KINDS, parseModStats, parseXpRows } = require("./leaderboard-import");
+
 const PINK = 0xff2d8a;
 
 // ---------------------------------------------------------------------
@@ -45,10 +47,8 @@ function flush() {
   try {
     fs.writeFileSync(DB_PATH + ".tmp", JSON.stringify(db, null, 2));
     fs.renameSync(DB_PATH + ".tmp", DB_PATH);
-  } catch (e) { console.error("[save]", e.message); }
+  } catch (e) { dirty = true; console.error("[save]", e.message); }
 }
-setInterval(flush, 5000);
-for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => { flush(); process.exit(0); });
 
 const DEFAULTS = () => ({
   prefix: ",", modlog: null, immuneRoles: [], dmOnAction: true, requireReason: false,
@@ -123,6 +123,7 @@ const PAGES = {
     ["levelreward", "[add <level> <@role> | remove <level>]", "manage roles awarded at certain levels"],
   ] },
   4: { cat: "Leveling", rows: [
+    ["lbread", "[preview|apply|roles|export]", "read XP from a pasted leaderboard or level roles"],
     ["rank", "[user]", "show your (or someone's) level and xp progress"],
     ["resetxp", "<@user | all>", "reset a member's xp, or the whole server with `all`"],
     ["setlevel", "<@user> <level>", "set a member's level (xp progress resets to 0)"],
@@ -152,6 +153,7 @@ const PAGES = {
     ["unlock", "[#channel]", "let @everyone send messages in a channel again"],
   ] },
   8: { cat: "Moderation", rows: [
+    ["modread", "[message link|set|clear|link]", "import another bot’s moderation stats"],
     ["untimeout", "<@user> [reason]", "remove a member's timeout early"],
     ["warn", "<@user> [reason]", "issue a formal warning to a member"],
     ["warnings", "[@user]", "list warnings (optionally for one user)"],
@@ -174,7 +176,7 @@ const PAGES = {
   ] },
   14: { cat: "Utility", rows: [
     ["reactionsnipe", "[n]", "show the last reaction removed from a message"],
-    ["reload", "[command|all]", "reload commands and events from disk (files changed on disk)"],
+    ["reload", "", "reload the saved server configuration from disk"],
     ["setbotbanner", "[image | remove]", "set my banner for THIS server (attach an image)"],
     ["setbotbio", "[text | remove]", "set my bio for THIS server"],
     ["setbotpfp", "[image | remove]", "set my avatar for THIS server (attach an image)"],
@@ -747,9 +749,9 @@ const roleLabel = (m, id) => (m.guild.roles.cache.get(id) ? "@" + m.guild.roles.
 const userName = async (m, id) => (await m.client.users.fetch(id).catch(() => null))?.username ?? "unknown user";
 const avatarOf = (u) => u.displayAvatarURL({ extension: "png", size: 256 });
 
-async function lbPayload(guild, client, page, ownerId) {
+async function lbPayload(guild, client, page, ownerId, all = null) {
   const g = G(guild.id);
-  const all = await rankingOf(guild);
+  all ??= await rankingOf(guild);
   const pages = Math.max(1, Math.ceil(all.length / 10));
   page = Math.min(Math.max(page || 1, 1), pages);
   const blocks = await Promise.all(all.slice((page - 1) * 10, page * 10).map(async ([id, u], i) => {
@@ -926,6 +928,7 @@ function reasonOf(m, args, from) {
 
 // snipes (memory only)
 const stickyTimers = new Map();
+const stickySending = new Set();
 const snipes = { del: new Map(), edit: new Map(), react: new Map() };
 const pushSnipe = (map, ch, v) => {
   const a = map.get(ch) || [];
@@ -935,8 +938,23 @@ const pushSnipe = (map, ch, v) => {
 
 // leveling math
 const need = (l) => 5 * l * l + 50 * l + 100;
-const cumulative = (l) => { let t = 0; for (let i = 0; i < l; i++) t += need(i); return t; };
-const levelOf = (total) => { let l = 0, t = total; while (t >= need(l)) { t -= need(l); l++; } return { level: l, into: t }; };
+function cumulative(l) {
+  if (l <= 0) return 0;
+  const factors = [l - 1, l, 2 * l - 1];
+  factors[factors.findIndex((n) => n % 2 === 0)] /= 2;
+  factors[factors.findIndex((n) => n % 3 === 0)] /= 3;
+  return 5 * factors.reduce((a, n) => a * n, 1) + 25 * l * (l - 1) + 100 * l;
+}
+const levelOf = (total) => {
+  if (!Number.isSafeInteger(total) || total < 0) return { level: 0, into: 0 };
+  let low = 0, high = 1;
+  while (cumulative(high) <= total) high *= 2;
+  while (high - low > 1) {
+    const mid = Math.floor((low + high) / 2);
+    if (cumulative(mid) <= total) low = mid; else high = mid;
+  }
+  return { level: low, into: total - cumulative(low) };
+};
 const xpOf = (g, uid) => (g.xp[uid] ||= { total: 0, last: 0 });
 
 // give reward roles up to `level`; with remove=true also take away the ones above it
@@ -1236,18 +1254,53 @@ def("warnings", null, async (m, a, p) => {
 
 def("cases", P.ModerateMembers, async (m, a, p) => {
   const user = a[0] ? await getUser(m, a[0]) : null;
+  if (a[0] && !user) return err(m, "couldn't find that user");
   const list = G(m.guild.id).cases.filter((c) => !user || c.userId === user.id).sort((x, y) => y.id - x.id);
   if (!list.length) return say(m, "no cases found");
   return say(m, await caseText(m, list, user ? `🗂️ cases for **${user.username}**: ${list.length} total\n` : `🗂️ all cases: ${list.length} total\n`, true));
 });
 
+const caseIdOf = (s) => /^#?[1-9]\d*$/.test(s || "") && Number.isSafeInteger(Number(s.replace(/^#/, ""))) ? Number(s.replace(/^#/, "")) : null;
+def("case", P.ModerateMembers, async (m, a, p) => {
+  const id = caseIdOf(a[0]);
+  if (!id) return usage(m, p, "case <id>");
+  const c = G(m.guild.id).cases.find((row) => row.id === id);
+  if (!c) return err(m, "case not found");
+  const { dur, reason } = splitCase(c);
+  const [user, mod] = await Promise.all([userName(m, c.userId), userName(m, c.modId)]);
+  return card(m, { eyebrow: "XX • Moderation", title: `Case #${id}`, subtitle: [c.type, dur].filter(Boolean).join(" · "),
+    blocks: [{ label: "Member", value: `${user} (${c.userId})` }, { label: "Moderator", value: mod },
+      { label: "Reason", value: reason || "no reason provided" }], footL: new Date(c.at).toUTCString(), footR: m.guild.name });
+});
+def("delwarn", P.ManageGuild, async (m, a, p) => {
+  const id = caseIdOf(a[0]);
+  if (!id) return usage(m, p, "delwarn <id>");
+  const g = G(m.guild.id), index = g.cases.findIndex((c) => c.id === id);
+  if (index < 0) return err(m, "case not found");
+  const [removed] = g.cases.splice(index, 1);
+  save();
+  return ok(m, `removed ${removed.type} case #${id}`);
+});
+def("clearwarns", P.ManageGuild, async (m, a, p) => {
+  if (!a[0]) return usage(m, p, "clearwarns <@user>");
+  const user = await getUser(m, a[0]);
+  if (!user) return err(m, "couldn't find that user");
+  const g = G(m.guild.id), kept = g.cases.filter((c) => c.type !== "warn" || c.userId !== user.id);
+  const n = g.cases.length - kept.length;
+  if (!n) return info(m, `${user.username} has no warnings`);
+  g.cases = kept; save();
+  return ok(m, `removed ${n} warning${n === 1 ? "" : "s"} for ${user.username}`);
+});
+
 // plain-text case list shared by history / cases / warnings (newest first, trimmed to Discord's 2000 chars)
 async function caseText(m, list, head, withType) {
   const names = {};
-  for (const id of new Set(list.map((c) => c.modId))) names[id] = await userName(m, id);
+  await Promise.all([...new Set(list.slice(0, 90).map((c) => c.modId))].map(async (id) => {
+    names[id] = m.guild.members.cache.get(id)?.user.username ?? await userName(m, id);
+  }));
   const esc = (t) => String(t).replace(/\n+/g, " ").slice(0, 150);
   let out = head, shown = 0;
-  for (const c of list) {
+  for (const c of list.slice(0, 90)) {
     const { dur, reason } = splitCase(c);
     const hasReason = reason && reason !== "no reason provided";
     const lead = withType ? ` **${c.type}**${dur ? ` \`${dur}\`` : ""} ·` : "";
@@ -1272,46 +1325,7 @@ def(["history", "hist"], P.ModerateMembers, async (m, a, p) => {
 //  reply to the other bot's modstats message (or pass a message link / id; with no argument the newest bot message with an embed/image is used)
 //  embeds are parsed as text, image cards are OCR'd. Counts are stored per moderator in guild.modImport (overwrites a previous import of the same mod,
 //  so re-reading the same message never double counts) and are merged into ,modstats.
-const MS_KINDS = "ban|unban|kick|timeout|untimeout|mute|unmute|warn|softban|purge|note|jail";
-const MS_KIND_A = new RegExp(`\\b(${MS_KINDS})s?\\b\\s*[:=x×]?\\s*(\\d{1,6})\\b`, "gi");   // "ban 3", "kick: 2"
-const MS_KIND_B = new RegExp(`\\b(\\d{1,6})\\s*[x×]?\\s*(${MS_KINDS})s?\\b`, "gi");          // "3 bans"
-const MS_CHROME = /mod(?:eration)?\s*stats|leaderboard|ranked by|total cases?|cases? total|^\W*\d+\s*\/\s*\d+\W*$|^\W*page\b|^\W*(?:today|yesterday)\b|^\W*\d{1,2}[:\/]\d{2}/i;
-function parseModStats(texts) {
-  const rows = []; let cur = null;
-  const push = () => { if (cur && cur.name && (cur.n || Object.keys(cur.types).length)) rows.push(cur); cur = null; };
-  for (const raw of texts.flatMap((t) => String(t).split(/\r?\n+/))) {
-    let l = raw.replace(/<a?:\w+:\d+>/g, " ").replace(/<@!?(\d{15,25})>/g, " @id_$1 ").replace(/[*~`|>•·→]+/g, " ").replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, " ").replace(/\s+/g, " ").trim();
-    if (!l || MS_CHROME.test(l)) continue;
-    // "ban 3 · kick 2" (kind first) vs "3 bans · 2 kicks" (number first): keep whichever reading matches more
-    const mA = [...l.matchAll(MS_KIND_A)], mB = [...l.matchAll(MS_KIND_B)];
-    const useB = mB.length > mA.length, kinds = {};
-    for (const x of useB ? mB : mA) { const k = (useB ? x[2] : x[1]).toLowerCase(); kinds[k] = (kinds[k] || 0) + Number(useB ? x[1] : x[2]); }
-    let rest = l.replace(useB ? MS_KIND_B : MS_KIND_A, " ")
-                .replace(/[,;]+/g, " ").replace(/\s+/g, " ").trim().replace(/[\s:–—-]+$/, "");
-    const hasKinds = Object.keys(kinds).length > 0;
-    // "<n> actions" / bare number -> total for the current row
-    const tot = /^(?:total\s*)?(\d{1,6})\s*(?:mod\s*)?(?:actions?|cases?|total)?$/i.exec(rest);
-    if (tot && cur) { cur.n = Number(tot[1]); continue; }
-    if (hasKinds && !rest) { if (cur) for (const [k, v] of Object.entries(kinds)) cur.types[k] = (cur.types[k] || 0) + v; continue; }
-    // name line: [rank] name [sep number [actions]]
-    const nm = /^(?:#?(\d{1,3})\s*[.):\-]?\s+)?(@id_\d+|[^\d<:][^:–—\-]{0,40}?|[\w.\-]+)(?:\s*[:–—\-]\s*|\s+)(\d{1,6})\s*(?:mod\s*)?(?:actions?|cases?)?$/i.exec(rest)
-            || /^(?:#?(\d{1,3})\s*[.):\-]?\s+)?(@id_\d+|[^\d<:\s][^:]{0,40})$/i.exec(rest);
-    if (!nm) continue;
-    const name = nm[2].replace(/^@(?!id_\d)/, "").trim();
-    if (!name || /^(?:actions?|cases?|total|mods?|moderators?)$/i.test(name)) continue;
-    push();
-    cur = { rank: nm[1] ? Number(nm[1]) : 0, name, n: nm[3] ? Number(nm[3]) : 0, types: {} };
-    if (hasKinds) for (const [k, v] of Object.entries(kinds)) cur.types[k] = v;
-  }
-  push();
-  for (const r of rows) {
-    const sum = Object.values(r.types).reduce((a, b) => a + b, 0);
-    if (!r.n) r.n = sum;
-    else if (sum > r.n) r.n = sum;
-    if (sum < r.n && sum > 0) r.types.imported = r.n - sum;
-  }
-  return rows;
-}
+const MS_KIND_A = new RegExp(`\\b(${MS_KINDS})s?\\b\\s*[:=x×]?\\s*(\\d{1,6})\\b`, "gi");
 // name from the other bot's card -> user id (mention / id wins; otherwise a unique exact match, tolerant to OCR mixing up spaces, "_" and "." )
 const nz = (s) => String(s || "").toLowerCase().replace(/[\s_.]+/g, "");
 const nzc = (s) => nz(s).replace(/[1l|!]/g, "i").replace(/0/g, "o");   // OCR confuses I / l / 1 and O / 0
@@ -1324,20 +1338,26 @@ async function msResolve(m, name, fuzzy) {
   const same = (x) => [x.user.username, x.displayName, x.user.globalName, x.user.tag].some((v) => v && (cut ? norm(v).startsWith(norm(q)) : norm(v) === norm(q)));
   const hit = m.guild.members.cache.filter(same);
   if (hit.size === 1) return hit.first().id;
-  if (fuzzy) return null;
+  if (hit.size > 1 || fuzzy) return null;
   const found = await m.guild.members.search({ query: q.split(/[\s_.]+/)[0].slice(0, 32), limit: 20 }).catch(() => null);
   const ok2 = found?.filter(same);
   return ok2?.size === 1 ? ok2.first().id : null;
 }
-async function msSource(m, arg) {
-  if (msgImages(m, 10).length) return m;   // ,modstats read + screenshots attached to the same message
-  if (m.reference?.messageId) return m.channel.messages.fetch(m.reference.messageId).catch(() => null);
-  const link = /discord(?:app)?\.com\/channels\/(\d+)\/(\d+)\/(\d+)/.exec(arg || "");
-  if (link) return link[1] === m.guild.id ? m.guild.channels.cache.get(link[2])?.messages?.fetch(link[3]).catch(() => null) ?? null : null;
-  const id = idOf(arg);
-  if (id) return m.channel.messages.fetch(id).catch(() => null);
-  const recent = await m.channel.messages.fetch({ limit: 30 }).catch(() => null);   // no argument: newest message of another bot that has an embed / image
-  return recent?.find((x) => x.author.bot && x.author.id !== m.client.user.id && (x.embeds.length || msgImages(x).length)) ?? null;
+async function leaderboardSource(m, arg, { recent = false, attachments = false } = {}) {
+  if (arg) {
+    const id = idOf(arg);
+    if (id) return m.channel.messages.fetch(id).catch(() => null);
+    const link = /^<?https:\/\/(?:(?:www|canary|ptb)\.)?discord(?:app)?\.com\/channels\/(\d+)\/(\d+)\/(\d+)>?$/.exec(arg);
+    if (!link || link[1] !== m.guild.id) return null;
+    const ch = m.guild.channels.cache.get(link[2]);
+    if (!ch?.messages || !ch.permissionsFor(m.member)?.has([P.ViewChannel, P.ReadMessageHistory])) return null;
+    return ch.messages.fetch(link[3]).catch(() => null);
+  }
+  if (attachments && msgImages(m, 10).length) return m;
+  if (m.reference?.messageId) return m.fetchReference().catch(() => null);
+  if (!recent) return null;
+  const list = await m.channel.messages.fetch({ limit: 30 }).catch(() => null);
+  return list?.find((x) => x.author.bot && x.author.id !== m.client.user.id && (x.embeds.length || msgImages(x).length)) ?? null;
 }
 // ---- reads a mod-stats CARD image row by row.
 //  the card layout is fixed (1920px wide, first row centre y=414, one row every 132px): the name, the breakdown line and the white total
@@ -1359,10 +1379,8 @@ function msRow(name, sub, total) {
   if (name.length < 2 || !n) return null;
   return { rank: 0, name, n, types, check };
 }
-async function readModCard(worker, T, url) {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`image HTTP ${res.status}`);
-  const img = await loadImage(Buffer.from(await res.arrayBuffer()));
+async function readLeaderboardCard(worker, T, url) {
+  const img = await loadImage(await discordAttachment(url));
   const s = img.width / MS_BASE_W;
   const rows = Math.max(1, Math.min(15, Math.round((img.height / s - 640) / MS_STEP) + 1));
   const crop = (x, y, w, h, bright) => {
@@ -1381,18 +1399,31 @@ async function readModCard(worker, T, url) {
   };
   const setP = async (o) => { try { await worker.setParameters(o); } catch {} };
   const ys = Array.from({ length: rows }, (_, i) => MS_ROW0 + MS_STEP * i);
-  const read = async (fn) => { const out = []; for (const by of ys) out.push(((await worker.recognize(fn(by))).data.text || "").trim()); return out; };
+  const recognize = async (buf) => ((await worker.recognize(buf, {}, { text: true })).data.text || "").trim();
+  const read = async (fn) => { const out = []; for (const by of ys) out.push(await recognize(fn(by))); return out; };
   await setP({ tessedit_pageseg_mode: String(T.PSM?.SINGLE_LINE ?? 7), tessedit_char_whitelist: "" });
   const names = await read((by) => crop(390, by - 62, 960, 74, false));
   const subs = await read((by) => crop(390, by + 10, 960, 40, false));
   await setP({ tessedit_char_whitelist: "0123456789" });
   const nums = await read((by) => crop(1250, by - 34, 520, 68, true));
-  await setP({ tessedit_pageseg_mode: String(T.PSM?.AUTO ?? 3), tessedit_char_whitelist: "" });
-  return names.map((nm, i) => {
-    const r = msRow(nm, subs[i], nums[i]);
-    if (r) { try { r.sig = avSig(img, (318 - 32) * s, (ys[i] - 32) * s, 64 * s, 64 * s); } catch {} }
-    return r;
-  }).filter(Boolean);
+  // Single-line segmentation can miss short names in a very wide crop.
+  await setP({ tessedit_pageseg_mode: String(T.PSM.SPARSE_TEXT), tessedit_char_whitelist: "" });
+  for (let i = 0; i < names.length; i++) {
+    if (!names[i] && nums[i]) names[i] = await recognize(crop(385, ys[i] - 55, 750, 62, true));
+  }
+  await setP({ tessedit_pageseg_mode: String(T.PSM.AUTO), tessedit_char_whitelist: "" });
+  return names.map((name, i) => {
+    let sig = null;
+    try { sig = avSig(img, (318 - 32) * s, (ys[i] - 32) * s, 64 * s, 64 * s); } catch {}
+    return { name, sub: subs[i], total: nums[i], sig };
+  });
+}
+
+async function readModCard(worker, T, url) {
+  return (await readLeaderboardCard(worker, T, url)).flatMap(({ name, sub, total, sig }) => {
+    const row = msRow(name, sub, total);
+    return row ? [{ ...row, sig }] : [];
+  });
 }
 // ---- avatars: the little 16x16 fingerprint of the avatar circle on the card is compared with the avatars of the server's moderators
 function avSig(src, sx, sy, sw, sh) {
@@ -1414,7 +1445,10 @@ async function userSig(u) {
     const res = await fetch(u.displayAvatarURL({ extension: "png", size: 128, forceStatic: true }));
     if (res.ok) { const im = await loadImage(Buffer.from(await res.arrayBuffer())); sig = avSig(im, im.width * 0.152, im.height * 0.152, im.width * 0.696, im.height * 0.696); }
   } catch {}
-  avCache.set(key, sig);
+  if (sig) {
+    if (avCache.size >= 600) avCache.delete(avCache.keys().next().value);
+    avCache.set(key, sig);
+  }
   return sig;
 }
 // rows (with .sig) -> Map(row -> user id) for the rows whose avatar clearly matches ONE moderator
@@ -1448,14 +1482,21 @@ function bindNamedKeys(guild) {
   const g = G(guild.id); let n = 0;
   for (const key of Object.keys(g.modImport || {})) {
     if (!key.startsWith("n:")) continue;
-    const q = nzc(key.slice(2)); if (q.length < 2) continue;
-    const hit = guild.members.cache.filter((x) => !x.user.bot && [x.user.username, x.displayName, x.user.globalName].some((v) => v && nzc(v) === q));
+    const q = nz(key.slice(2)); if (q.length < 2 || /[.…]$/.test(key)) continue;
+    const hit = guild.members.cache.filter((x) => !x.user.bot && [x.user.username, x.displayName, x.user.globalName].some((v) => v && nz(v) === q));
     if (hit.size === 1) { migrateImport(g, key, hit.first().id); n++; }
   }
   return n;
 }
+const modImportsInFlight = new Set();
 async function modstatsRead(m, a, p) {
   if (!m.member.permissions.has(P.ManageGuild)) return err(m, "you need **manage server** to import mod stats");
+  if (modImportsInFlight.has(m.guild.id)) return info(m, "another mod stats import is in progress");
+  modImportsInFlight.add(m.guild.id);
+  try { return await runModstatsRead(m, a, p); }
+  finally { modImportsInFlight.delete(m.guild.id); }
+}
+async function runModstatsRead(m, a, p) {
   const g = G(m.guild.id), sub = (a[1] || "").toLowerCase();
   const nameOf = async (id) => (await userName(m, id)) || id;
   if (sub === "clear") {
@@ -1482,19 +1523,21 @@ async function modstatsRead(m, a, p) {
     return ok(m, `removed the imported stats of **${n}** moderator${n === 1 ? "" : "s"}`);
   }
   if (sub === "link") {   // ,modstats read link <name> <@mod|id>  -> attach stats saved under a bare name to a real user
-    const id = idOf(a[3]) || (await getMember(m, a[3]))?.id, key = Object.keys(g.modImport).find((k) => k.toLowerCase() === "n:" + String(a[2] || "").replace(/^n:/i, "").toLowerCase());
-    if (!a[2] || !id) return usage(m, p, "modstats read link <name> <@mod|id>");
+    const name = a.slice(2, -1).join(" ").replace(/^n:/i, "");
+    const id = idOf(a.at(-1)) || (await getMember(m, a.at(-1)))?.id;
+    const key = Object.keys(g.modImport).find((k) => k.toLowerCase() === "n:" + name.toLowerCase());
+    if (!name || !id) return usage(m, p, "modstats read link <name> <@mod|id>");
     if (!key) return err(m, "no imported stats saved under that name");
     migrateImport(g, key, id);
     return ok(m, `linked **${key.slice(2)}** to **${await nameOf(id)}** — their next actions will add up on the same row`);
   }
   if (sub === "set") {
-    const id = idOf(a[2]) || (await getMember(m, a[2]))?.id, n = parseInt(a[3], 10);
-    if (!id || !(n >= 0)) return usage(m, p, "modstats read set <@mod|id> <actions>");
+    const id = idOf(a[2]) || (await getMember(m, a[2]))?.id, n = count(a[3], 1_000_000_000);
+    if (!id || n === null || a.length !== 4) return usage(m, p, "modstats read set <@mod|id> <actions>");
     g.modImport[id] = { n, types: {}, at: Date.now(), by: m.author.id, src: "manual" }; save();
     return ok(m, `**${await nameOf(id)}** now has **${n}** imported action${n === 1 ? "" : "s"}`);
   }
-  const msg = await msSource(m, a[1]);
+  const msg = await leaderboardSource(m, a[1], { recent: true, attachments: true });
   if (!msg) return err(m, `reply to the other bot's modstats message with \`${p}modstats read\` (or give its message link / id)`);
   if (msg.author.id === m.client.user.id) return err(m, "that's my own modstats — reply to the **other** bot's message");
   const wait = await m.reply({ content: "reading the mod stats…", allowedMentions: { parse: [], repliedUser: false } }).catch(() => null);
@@ -1508,8 +1551,12 @@ async function modstatsRead(m, a, p) {
     }
     return { done, bad };
   };
-  let rows = parseModStats(msgTexts(msg).filter((t) => !/^\s*\[button/i.test(t))), worker = null, ocrErr = "", ocrRaw = "";
+  let rows = parseModStats(msgTexts(msg, false)), worker = null, ocrErr = "", ocrRaw = "";
+  if (rows.some((r) => !r.name.startsWith("@id_")) && m.guild.members.cache.size < m.guild.memberCount) {
+    await m.guild.members.fetch({ time: 10_000 }).catch(() => {});
+  }
   let { done, bad } = await resolveRows(rows);
+  let fromOcr = false;
   try {
     const imgs = msgImages(msg, 10);
     if (!done.length && imgs.length) {
@@ -1517,37 +1564,47 @@ async function modstatsRead(m, a, p) {
         worker = await makeOcr();
         const T = require("tesseract.js"), cardRows = [];
         for (const u of imgs) { try { cardRows.push(...(await readModCard(worker, T, u))); } catch (e) { console.error("[modstats card]", e.message); } }
-        if (cardRows.length) { rows = cardRows; ({ done, bad } = await resolveRows(rows)); }
+        if (cardRows.length) { fromOcr = true; rows = cardRows; ({ done, bad } = await resolveRows(rows)); }
         else {   // not a standard card: old whole-image reading
           const texts = [];
           for (const u of imgs) texts.push(await ocrUrl(worker, u));
           ocrRaw = texts.join(" | ");
           const ocrRows = parseModStats(texts);
-          if (ocrRows.length) { rows = ocrRows; ({ done, bad } = await resolveRows(rows)); }
+          if (ocrRows.length) { fromOcr = true; rows = ocrRows; ({ done, bad } = await resolveRows(rows)); }
         }
       } catch (e) { ocrErr = e.message; console.error("[modstats read]", e.message); }
     }
   } finally { worker?.terminate?.().catch?.(() => {}); }
   if (bad.length) {   // not found by name: look at the avatars, then retry the names tolerantly (OCR confuses I/l/1, O/0)
-    await m.guild.members.fetch().catch(() => {});
+    if (bad.some((r) => r.sig)) await m.guild.members.fetch().catch(() => {});
     try {
-      const hit = await msAvatarMatch(m, bad, new Set(done.map((r) => r.id))), left = [];
+      const hit = bad.some((r) => r.sig) ? await msAvatarMatch(m, bad, new Set(done.map((r) => r.id))) : new Map(), left = [];
       for (const r of bad) { const id = hit.get(r); if (id) done.push({ id, ...r, how: "avatar" }); else left.push(r); }
       bad = left;
     } catch (e) { console.error("[modstats avatar]", e.message); }
-    if (bad.length) { const again = await resolveRows(bad, true); done.push(...again.done); bad = again.bad; }
+    if (fromOcr && bad.length) { const again = await resolveRows(bad, true); done.push(...again.done); bad = again.bad; }
   }
   await wait?.delete().catch(() => {});
   const seen = ocrRaw ? ` — OCR saw: ${clip(ocrRaw, 160)}` : "";
   if (!rows.length) return err(m, ocrErr ? `couldn't read the image: ${ocrErr}` : `couldn't find any moderator stats in that message${seen}`);
   // names that match no member (deleted users, left the server, OCR typos) are still saved, by name, so the card looks like the original
-  const byName = bad.filter((r) => r.n > 0 && /^[\w.\-…]{2,40}$/.test(r.name)).map((r) => ({ ...r, id: "n:" + r.name.slice(0, 40) }));
+  let byName = bad.filter((r) => /^[\p{L}\p{N}_. …-]{2,60}$/u.test(r.name)).map((r) => ({ ...r, id: "n:" + r.name }));
   bad = bad.filter((r) => !byName.includes(r) && !byName.some((x) => x.name === r.name));
-  done.push(...byName);
+  const unique = new Map(), conflicts = new Set();
+  for (const row of [...done, ...byName]) {
+    const key = row.id.startsWith("n:") ? row.id.toLowerCase() : row.id;
+    const old = unique.get(key);
+    if (old && (old.n !== row.n || Object.keys({ ...old.types, ...row.types }).some((k) => old.types[k] !== row.types[k]))) conflicts.add(key);
+    else if (!old) unique.set(key, row);
+  }
+  bad.push(...[...conflicts].map((k) => unique.get(k)));
+  done = [...unique].filter(([k]) => !conflicts.has(k)).map(([, r]) => r);
+  byName = done.filter((r) => r.id.startsWith("n:"));
   if (!done.length) return err(m, `read ${rows.length} row${rows.length === 1 ? "" : "s"} but couldn't match any name to a member (${rows.slice(0, 5).map((r) => r.name).join(", ")}) — use \`${p}modstats read set <@mod> <actions>\``);
   for (const r of done) {
-    g.modImport[r.id] = { n: r.n, types: r.types, at: Date.now(), by: m.author.id, src: msg.url };
-    if (!r.id.startsWith("n:")) for (const k of Object.keys(g.modImport)) if (k.startsWith("n:") && nzc(k.slice(2)) === nzc(r.name)) delete g.modImport[k];   // old bare-name copy of the same mod
+    const key = r.id.startsWith("n:") ? Object.keys(g.modImport).find((k) => k.toLowerCase() === r.id.toLowerCase()) || r.id : r.id;
+    g.modImport[key] = { n: r.n, types: r.types, at: Date.now(), by: m.author.id, src: msg.url };
+    if (!r.id.startsWith("n:")) for (const k of Object.keys(g.modImport)) if (k.startsWith("n:") && nz(k.slice(2)) === nz(r.name)) delete g.modImport[k];   // old bare-name copy of the same mod
   }
   save();
   const kinds = (t) => Object.entries(t).sort((x, y) => y[1] - x[1]).map(([k, v]) => `${k} ${v}`).join(" · ");
@@ -1567,7 +1624,7 @@ async function modstatsRead(m, a, p) {
 async function msPayload(guild, client, page, ownerId, prefix) {
   try { bindNamedKeys(guild); } catch {}
   const PER = 15;
-  const by = {};
+  const by = Object.create(null);
   const gd = G(guild.id), cases = gd.cases;
   for (const c of cases) { (by[c.modId] ||= { n: 0 }).n++; by[c.modId][c.type] = (by[c.modId][c.type] || 0) + 1; }
   let impTotal = 0; // stats imported from another bot with ,modstats read
@@ -1602,7 +1659,8 @@ async function msPayload(guild, client, page, ownerId, prefix) {
   }
   return payload;
 }
-def(["modstats", "mods"], P.ModerateMembers, async (m, a, p) => {
+def("modread", P.ModerateMembers, (m, a, p) => modstatsRead(m, ["read", ...a], p));
+def(["modstats", "mods", "mod"], P.ModerateMembers, async (m, a, p) => {
   if ((a[0] || "").toLowerCase() === "read") return modstatsRead(m, a, p);
   if (!G(m.guild.id).cases.length && !Object.keys(G(m.guild.id).modImport || {}).length && !Object.keys(G(m.guild.id).modLive || {}).length) return info(m, "no moderation actions recorded yet");
   const payload = await msPayload(m.guild, m.client, 1, m.author.id, p);
@@ -1648,7 +1706,7 @@ def(["modconfig", "modset", "modsetup"], P.ManageGuild, async (m, a, p) => {
 
 // ---- channel control
 const everyone = (m) => m.guild.roles.everyone;
-const chanEdit = (ch, role, perms, reason) => ch.permissionOverwrites.edit(role, perms, reason ? { reason } : undefined).then(() => true).catch(() => false);
+const chanEdit = (ch, role, perms, reason) => ch.permissionOverwrites?.edit(role, perms, reason ? { reason } : undefined).then(() => true).catch(() => false);
 const textChannels = (m) => m.guild.channels.cache.filter((c) => c.type === ChannelType.GuildText);
 
 def("lock", P.ManageChannels, async (m, a) => {
@@ -1709,6 +1767,8 @@ def("levelchannel", P.ManageGuild, async (m, a, p) => {
   if ((a[0] || "").toLowerCase() === "here") { g.levelChannel = null; save(); return ok(m, "level-ups will be sent in the channel where the member levels up"); }
   const ch = getChannel(m, a[0]);
   if (!ch) return usage(m, p, "levelchannel <#channel | here>");
+  const bad = joinChannelError(m, ch);
+  if (bad) return err(m, bad);
   g.levelChannel = ch.id; save(); ok(m, `level-up messages will now be sent in ${ch}.`);
 });
 def("levelmessage", P.ManageGuild, async (m, a) => {
@@ -1716,7 +1776,7 @@ def("levelmessage", P.ManageGuild, async (m, a) => {
   if (!a.length) return info(m, `current: ${g.levelMessage}`);
   g.levelMessage = a[0].toLowerCase() === "reset" ? DEFAULTS().levelMessage : a.join(" ");
   save();
-  const u = xpOf(g, m.author.id);
+  const u = g.xp[m.author.id] || { total: 0 };
   const preview = g.levelMessage
     .replaceAll("{user}", `${m.author}`).replaceAll("{username}", m.author.username)
     .replaceAll("{level}", `${levelOf(u.total).level + 1}`).replaceAll("{xp}", `${u.total}`).replaceAll("{server}", m.guild.name);
@@ -1760,10 +1820,156 @@ def("rank", null, async (m, a) => {
     username: user.username, avatar: avatarOf(user), level, into, need: need(level), rank: pos }) });
 });
 def(["leaderboard", "lb"], null, async (m) => {
-  if (!(await rankingOf(m.guild)).length) return info(m, "no xp data yet");
-  const payload = await lbPayload(m.guild, m.client, 1, m.author.id);
+  const ranking = await rankingOf(m.guild);
+  if (!ranking.length) return info(m, "no xp data yet");
+  const payload = await lbPayload(m.guild, m.client, 1, m.author.id, ranking);
   return m.reply({ ...payload, allowedMentions: { parse: [], repliedUser: false } }).catch((e) => console.error("[lb]", e.message));
 });
+function currentLevelRole(mem, g) {
+  return Object.entries(g.levelRewards)
+    .map(([lvl, roleId]) => ({ level: Number(lvl), role: mem.roles.cache.get(roleId) }))
+    .filter(({ level, role }) => Number.isInteger(level) && level > 0 && level <= 1000 && role)
+    .sort((a, b) => b.level - a.level)[0];
+}
+
+function xpMember(members, key) {
+  const id = idOf(key);
+  if (id) return members.get(id) ?? null;
+  const q = key.replace(/^@/, "").toLowerCase();
+  const matches = members.filter((mem) => [mem.user.username, mem.displayName, mem.user.globalName, mem.user.tag]
+    .some((name) => name?.toLowerCase() === q));
+  return matches.size === 1 ? matches.first() : null;
+}
+
+function xpFromRow(row) {
+  if (row.total !== undefined) {
+    return row.total > 1_000_000_000_000 || (row.level !== undefined && levelOf(row.total).level !== row.level) ? null : row.total;
+  }
+  if ((row.progress ?? 0) >= need(row.level)) return null;
+  return cumulative(row.level) + (row.progress ?? 0);
+}
+
+function xpSourceTexts(msg) {
+  const texts = msgTexts({ content: msg.content, components: msg.components });
+  for (const embed of msg.embeds || []) {
+    const d = embed.data || embed;
+    if (d.description) texts.push(d.description);
+    for (const f of d.fields || []) texts.push(`${f.name} | ${f.value.replace(/\r?\n/g, " | ")}`);
+  }
+  return texts;
+}
+
+function xpExport(members, g) {
+  const escape = (v) => csvCell(/^[\s]*[=+@-]/.test(String(v ?? "")) ? "'" + v : v);
+  const rows = [["user_id", "display_name", "total_xp", "level", "level_role", "role_level"]];
+  for (const mem of members.values()) {
+    if (mem.user.bot) continue;
+    const { level, role } = currentLevelRole(mem, g) || {};
+    const total = g.xp[mem.id]?.total;
+    rows.push([mem.id, mem.displayName, total, total == null ? "" : levelOf(total).level, role?.name, level]);
+  }
+  return rows.map((row) => row.map(escape).join(",")).join("\r\n") + "\r\n";
+}
+
+def("lbread", P.ManageGuild, async (m, a, p) => {
+  const U = "lbread [preview|apply] [message link|id] | roles [apply] | export";
+  const mode = a[0]?.toLowerCase();
+  const roles = mode === "roles", exporting = mode === "export";
+  const apply = mode === "apply" || (roles && a[1]?.toLowerCase() === "apply");
+  const arg = ["preview", "apply"].includes(mode) ? a[1] : a[0];
+  if ((exporting && a.length !== 1) || (roles && a.length > (apply ? 2 : 1)) ||
+      (!roles && !exporting && a.length > (["preview", "apply"].includes(mode) ? 2 : 1))) return usage(m, p, U);
+  const g = G(m.guild.id);
+  let parsed, fromImage = false;
+  if (!roles && !exporting) {
+    const ownAttachment = !arg && m.attachments.some((file) => /\.txt$/i.test(file.name || "") || isImg(file));
+    const source = ownAttachment ? m : await leaderboardSource(m, arg);
+    if (!source) return err(m, "reply to a text leaderboard or give its message link. Format: <@user> | total XP 450");
+    const texts = xpSourceTexts(source);
+    for (const file of [...source.attachments.values()].filter((f) => /\.txt$/i.test(f.name || "")).slice(0, 3)) {
+      try { texts.push((await discordAttachment(file.url, 256 * 1024)).toString("utf8")); }
+      catch (e) { return err(m, `couldn't read the text attachment: ${e.message}`); }
+    }
+    parsed = parseXpRows(texts);
+    const images = msgImages(source, 3);
+    if (!parsed.rows.length && images.length) {
+      if (apply) return err(m, "review the screenshot first, then upload the checked .txt export with lbread apply");
+      typing(m);
+      let worker;
+      try {
+        worker = await makeOcr();
+        const T = require("tesseract.js");
+        for (const url of images) {
+          const lines = await readLeaderboardCard(worker, T, url);
+          for (const line of lines) {
+            const level = /\bLEVEL\s+(\d+)\b/i.exec(line.sub)?.[1];
+            const total = count(line.total);
+            if (level == null || total == null || !line.name) { parsed.invalid.push("unreadable screenshot row"); continue; }
+            parsed.rows.push({ name: line.name, total, level: Number(level) });
+          }
+        }
+        fromImage = true;
+      } catch (e) { console.error("[lbread OCR]", e.message); return err(m, "couldn't read the screenshot. Try a text leaderboard."); }
+      finally { await worker?.terminate().catch(() => {}); }
+    }
+    if (!parsed.rows.length) return err(m, "no readable XP rows. Use: <@user> | total XP 450, or <@user> | level 2 | progress 30");
+  }
+  typing(m);
+  const members = await m.guild.members.fetch({ time: 15_000 }).catch(() => null);
+  if (!members) return err(m, "couldn't load the member list. Check the Server Members Intent and try again.");
+  if (exporting) {
+    const csv = Buffer.from(xpExport(members, g), "utf8");
+    if (csv.length > (m.guild.maximumUploadLimit || 10 * 1024 * 1024)) return err(m, "the CSV exceeds the server’s upload limit");
+    return m.reply({ files: [new AttachmentBuilder(csv, { name: "leaderboard.csv" })],
+      allowedMentions: { parse: [], repliedUser: false } });
+  }
+  const rows = new Map(), conflicts = new Set(), skipped = parsed?.invalid.map(() => "invalid format") || [];
+  if (roles) {
+    for (const mem of members.values()) {
+      if (mem.user.bot || Object.hasOwn(g.xp, mem.id)) continue;
+      const held = currentLevelRole(mem, g);
+      if (held) rows.set(mem.id, { mem, total: cumulative(held.level), held, estimated: true });
+    }
+  } else {
+    for (const r of parsed.rows) {
+      const mem = xpMember(members, r.name), total = xpFromRow(r);
+      if (!mem || mem.user.bot || total === null) { skipped.push(r.name); continue; }
+      const previous = rows.get(mem.id);
+      const estimated = r.total === undefined && r.progress === undefined;
+      if (previous && previous.total !== total) conflicts.add(mem.id);
+      if (!previous || !estimated) rows.set(mem.id, { mem, total, held: currentLevelRole(mem, g), estimated });
+    }
+    for (const id of conflicts) { skipped.push(rows.get(id).mem.displayName); rows.delete(id); }
+  }
+  for (const [id, r] of rows) {
+    if (r.estimated && Object.hasOwn(g.xp, id)) { rows.delete(id); skipped.push(r.mem.displayName); }
+  }
+  if (!rows.size) return info(m, skipped.length ? `no XP to import; ${skipped.length} invalid, ambiguous, or conflicting rows` : "no members with a level role and missing XP");
+  if (apply) {
+    for (const [id, r] of rows) xpOf(g, id).total = r.total;
+    save();
+  }
+  const entries = [...rows.values()];
+  const details = entries.slice(0, 5).map(({ mem, total, held, estimated }) => ({
+    label: mem.displayName, value: `${total.toLocaleString("en-US")} XP${estimated ? " (estimated minimum)" : ""} · level ${levelOf(total).level}${held ? ` · role: ${held.role.name}` : ""}`,
+  }));
+  const payload = await card(m, { eyebrow: "XX • Leveling", title: apply ? "Leaderboard updated" : "Leaderboard import",
+    badge: apply ? "SAVED" : "PREVIEW", tone: apply ? "good" : "neutral",
+    subtitle: `${entries.length} ${apply ? "saved" : "ready"} · ${skipped.length} skipped`,
+    blocks: [...details, ...(entries.length > 5 ? [{ text: `and ${entries.length - 5} more` }] : []),
+      ...(skipped.length ? [{ label: "Skipped", value: skipped.slice(0, 5).join(", ") }] : [])],
+    footL: apply ? p + "leaderboard" : fromImage ? "Review the text export before importing" : roles ? p + "lbread roles apply" : p + "lbread apply",
+    footR: m.guild.name,
+  });
+  if (fromImage) {
+    const data = [...rows].map(([id, r]) => `<@${id}> | total XP ${r.total}`).join("\n") + "\n";
+    return m.reply({ content: `Check the recognized XP, then upload this text file with \`${p}lbread apply\`.`,
+      files: [new AttachmentBuilder(Buffer.from(data, "utf8"), { name: "leaderboard-review.txt" })],
+      allowedMentions: { parse: [], repliedUser: false } });
+  }
+  return payload;
+});
+
 def("addxp", P.ManageGuild, async (m, a, p) => {
   const mem = await getMember(m, a[0]);
   const amt = parseInt(a[1], 10);
@@ -1901,9 +2107,15 @@ def(["clearsnipes", "cs"], P.ManageMessages, async (m) => {
   for (const map of Object.values(snipes)) map.delete(m.channel.id);
   say(m, "cleared all snipes in this channel");
 });
-const joinText = (cfg, mem) => String(cfg.message)
-  .replaceAll("{user}", `<@${mem.id}>`).replaceAll("{username}", mem.user.username)
-  .replaceAll("{server}", mem.guild.name).replaceAll("{count}", String(mem.guild.memberCount ?? ""));
+function joinText(cfg, mem) {
+  const vars = { user: `<@${mem.id}>`, username: mem.user.username, server: mem.guild.name, count: String(mem.guild.memberCount ?? "") };
+  return String(cfg.message).replace(/\{(user|username|server|count)\}/g, (_, key) => vars[key]);
+}
+
+function joinChannelError(m, ch) {
+  if (!ch?.isSendable?.()) return "choose a channel that can receive messages";
+  return checkChannel(m, ch, ["ViewChannel", ch.isThread?.() ? "SendMessagesInThreads" : "SendMessages"]);
+}
 // migrates the old single `channelId` into the new `channelIds` list
 function pjCfg(gid) {
   const c = G(gid).pingOnJoin;
@@ -1925,28 +2137,52 @@ async function welcomeImage(mem) {
 }
 // posts the welcome in every configured channel (ghost = ping then delete it, welcome posted without a ping)
 async function runPingOnJoin(mem, cfg) {
-  const chans = cfg.channelIds.map((id) => mem.guild.channels.cache.get(id)).filter((c) => c?.isTextBased?.());
-  const res = { sent: [], failed: [] };
-  if (!chans.length) return res;
+  const ids = [...new Set(cfg.channelIds)];
+  const res = { sent: [], failed: [], plain: [], ghostLeft: [] };
+  if (!ids.length) return res;
+  const mention = `<@${mem.id}>`;
   const text = joinText(cfg, mem);
+  const plainPing = text.includes(mention) || text.includes(`<@!${mem.id}>`) ? text : `${mention} ${text}`;
+  const allowedMentions = { parse: [], users: [mem.id] };
+  const chans = ids.map((id) => [id, mem.guild.channels.cache.get(id)]);
+  const needsCard = (ch) => cfg.card && ch?.isSendable?.() &&
+    (mem.guild.members.me ? ch.permissionsFor(mem.guild.members.me)?.has(P.AttachFiles) : true);
   let buf = null;
-  if (cfg.card) { try { buf = await welcomeImage(mem); } catch (e) { console.error("[pingonjoin card]", e.message); } }
-  for (const ch of chans) {
-    try {
-      const files = buf ? [new AttachmentBuilder(buf, { name: "welcome.png" })] : [];
-      if (cfg.ghost) {
-        const g = await ch.send({ content: `<@${mem.id}>`, allowedMentions: { users: [mem.id] } });
-        g.delete().catch(() => {});
-        await ch.send({ content: text, files, allowedMentions: { parse: [] } });
-      } else {
-        await ch.send({ content: text, files, allowedMentions: { users: [mem.id] } });
-      }
-      res.sent.push(ch);
-    } catch (e) { console.error("[pingonjoin]", e.message); res.failed.push(ch); }
+  if (chans.some(([, ch]) => needsCard(ch))) {
+    try { buf = await welcomeImage(mem); } catch (e) { console.error("[pingonjoin card]", e.message); }
   }
+  await Promise.all(chans.map(async ([id, ch]) => {
+    if (!ch?.isSendable?.()) { res.failed.push(id); return; }
+    let ping = null;
+    try {
+      // If sending the ghost ping fails, still try the ordinary welcome.
+      if (cfg.ghost) ping = await ch.send({ content: mention, allowedMentions }).catch(() => null);
+      if (ping) {
+        await ping.delete().catch((e) => { if (e.code !== 10008) res.ghostLeft.push(id); });
+      }
+      const payload = { content: (ping ? text : plainPing).slice(0, 2000), allowedMentions: ping ? { parse: [] } : allowedMentions };
+      if (buf && needsCard(ch)) {
+        try { await ch.send({ ...payload, files: [new AttachmentBuilder(buf, { name: "welcome.png" })] }); }
+        catch (e) {
+          // Discord declined the attachment. Retry as text, preserving the ping.
+          if (![50013, 40005].includes(e.code)) throw e;
+          await ch.send(payload);
+          res.plain.push(id);
+        }
+      } else {
+        await ch.send(payload);
+        if (cfg.card) res.plain.push(id);
+      }
+      res.sent.push(id);
+    } catch (e) { console.error("[pingonjoin]", id, e.code || e.name); res.failed.push(id); }
+  }));
   return res;
 }
-const pjToggle = (s) => ({ on: true, enable: true, enabled: true, yes: true, true: true, off: false, disable: false, disabled: false, no: false, false: false })[String(s || "").toLowerCase()];
+const pjToggle = (s) => {
+  const v = String(s || "").toLowerCase();
+  if (["on", "enable", "enabled", "yes", "true"].includes(v)) return true;
+  if (["off", "disable", "disabled", "no", "false"].includes(v)) return false;
+};
 def(["pingonjoin", "joinping", "welcomeping"], P.ManageGuild, async (m, a, p) => {
   const cfg = pjCfg(m.guild.id);
   if ((a[0] || "").toLowerCase() === "status" && a[1]) a = a.slice(1);
@@ -1954,6 +2190,9 @@ def(["pingonjoin", "joinping", "welcomeping"], P.ManageGuild, async (m, a, p) =>
   const U = "pingonjoin [on|off|channel #ch…|channel remove #ch|message <text|reset>|card <on|off>|ghost <on|off>|test]";
   if (sub === "on" || sub === "enable") {
     if (!cfg.channelIds.length) return err(m, `set a channel first: ${p}pingonjoin channel #channel`);
+    if (!cfg.channelIds.some((id) => !joinChannelError(m, m.guild.channels.cache.get(id)))) {
+      return err(m, "i can't post in any configured welcome channel. Check the channels and permissions first.");
+    }
     cfg.enabled = true; save(); return ok(m, "ping on join **enabled**");
   }
   if (sub === "off" || sub === "disable") { cfg.enabled = false; save(); return ok(m, "ping on join **disabled**"); }
@@ -1964,22 +2203,24 @@ def(["pingonjoin", "joinping", "welcomeping"], P.ManageGuild, async (m, a, p) =>
     else if (w === "add") rest = rest.slice(1);
     else if (w === "clear" || w === "reset") { cfg.channelIds = []; cfg.enabled = false; save(); return ok(m, "all channels removed — ping on join **disabled**"); }
     if (!rest.length) return usage(m, p, mode === "remove" ? "pingonjoin channel remove <#channel>" : "pingonjoin channel <#channel…>");
-    const picked = [];
+    const picked = new Set();
     for (const tok of rest) {
       const ch = getChannel(m, tok);
-      if (!ch) return err(m, `couldn't find ${tok}`);
-      if (mode === "add") { const bad = checkChannel(m, ch); if (bad) return err(m, bad); }
-      if (!picked.includes(ch)) picked.push(ch);
+      const id = ch?.id || (mode === "remove" ? idOf(tok) : "");
+      if (!id) return err(m, `couldn't find ${tok}`);
+      if (mode === "add") { const bad = joinChannelError(m, ch); if (bad) return err(m, bad); }
+      picked.add(id);
     }
     if (mode === "remove") {
-      const gone = picked.filter((c) => cfg.channelIds.includes(c.id));
+      const gone = cfg.channelIds.filter((id) => picked.has(id));
       if (!gone.length) return err(m, "that channel isn't in the list");
-      cfg.channelIds = cfg.channelIds.filter((id) => !gone.some((c) => c.id === id));
+      cfg.channelIds = cfg.channelIds.filter((id) => !picked.has(id));
       if (!cfg.channelIds.length) cfg.enabled = false;
-      save(); return ok(m, `removed ${gone.join(" ")}${cfg.channelIds.length ? "" : " — no channels left, ping on join **disabled**"}`);
+      save(); return ok(m, `removed ${gone.map((id) => `<#${id}>`).join(" ")}${cfg.channelIds.length ? "" : " — no channels left, ping on join **disabled**"}`);
     }
-    for (const c of picked) if (!cfg.channelIds.includes(c.id)) cfg.channelIds.push(c.id);
-    if (cfg.channelIds.length > 10) { cfg.channelIds.length = 10; save(); return err(m, "you can set up to 10 channels — kept the first 10"); }
+    const next = [...new Set([...cfg.channelIds, ...picked])];
+    if (next.length > 10) return err(m, "you can set up to 10 channels");
+    cfg.channelIds = next;
     save(); return ok(m, `new members will be pinged in ${cfg.channelIds.map((id) => `<#${id}>`).join(" ")}`);
   }
   if (sub === "message") {
@@ -1997,12 +2238,16 @@ def(["pingonjoin", "joinping", "welcomeping"], P.ManageGuild, async (m, a, p) =>
   if (sub === "test") {
     if (!cfg.channelIds.length) return err(m, `set a channel first: ${p}pingonjoin channel #channel`);
     const r = await runPingOnJoin(m.member, cfg);
-    if (!r.sent.length) return err(m, `couldn't send in ${r.failed.join(" ") || "any channel"} — check my permissions there`);
-    return ok(m, `sent a test welcome in ${r.sent.join(" ")}${r.failed.length ? `\ncouldn't send in ${r.failed.join(" ")}` : ""}`);
+    const channels = (ids) => ids.map((id) => m.guild.channels.cache.has(id) ? `<#${id}>` : `channel ${id}`).join(" ");
+    if (!r.sent.length) return err(m, `couldn't send in ${channels(r.failed) || "any channel"} — check my permissions there`);
+    return ok(m, [`sent a test welcome in ${channels(r.sent)}`,
+      r.failed.length && `unavailable: ${channels(r.failed)}`,
+      r.plain.length && `text only (card unavailable): ${channels(r.plain)}`,
+      r.ghostLeft.length && `couldn't delete the ghost ping in ${channels(r.ghostLeft)}`,
+    ].filter(Boolean).join("\n"));
   }
   if (sub !== "status") return usage(m, p, U);
-  const prev = String(cfg.message).replaceAll("{user}", m.author.username).replaceAll("{username}", m.author.username)
-    .replaceAll("{server}", m.guild.name).replaceAll("{count}", String(m.guild.memberCount ?? ""));
+  const prev = joinText(cfg, m.member).replaceAll(`<@${m.author.id}>`, () => m.author.username);
   return sendCard(m, { eyebrow: "Ping on join", badge: cfg.enabled ? "ENABLED" : "DISABLED", tone: cfg.enabled ? "good" : "bad", glow: true,
     footL: p + "pingonjoin", footR: cfg.enabled ? "active" : "paused", blocks: [
     { label: "Channels", value: cfg.channelIds.length ? cfg.channelIds.map((id) => chLabel(m, id)).join(" ") : "not set" },
@@ -2083,14 +2328,14 @@ function walkComps(list, texts, imgs, depth = 0) {
     if (typeof d.content === "string" && d.content) texts.push(d.content);
     if (d.label) texts.push(`[button${d.disabled ? " disabled" : ""}] ${d.label}`);
     if (d.type === 12 || c.type === 12) for (const it of c.items || d.items || []) {
-      const u = it?.media?.url || it?.data?.media?.url; if (u) imgs.push(u);
+      const media = it?.media || it?.data?.media; const u = media?.proxyURL || media?.proxy_url || media?.url; if (u) imgs.push(u);
       const ds = it?.description || it?.data?.description; if (ds) texts.push(ds);
     }
     walkComps(c.components || d.components, texts, imgs, depth + 1);
     if (c.accessory || d.accessory) walkComps([c.accessory || d.accessory], texts, imgs, depth + 1);
   }
 }
-function msgTexts(msg) {
+function msgTexts(msg, includeFooter = true) {
   const out = [];
   if (msg.content) out.push(msg.content);
   for (const e of msg.embeds || []) {
@@ -2099,7 +2344,7 @@ function msgTexts(msg) {
     if (d.title) out.push(d.title);
     if (d.description) out.push(d.description);
     for (const f of d.fields || []) out.push(`${f.name}: ${f.value}`);
-    if (d.footer?.text) out.push(d.footer.text);
+    if (includeFooter && d.footer?.text) out.push(d.footer.text);
   }
   try { walkComps(msg.components, out, []); } catch {}
   return out;
@@ -2107,7 +2352,7 @@ function msgTexts(msg) {
 const isImg = (x) => /^image\//.test(x.contentType || "") || /\.(png|jpe?g|webp|gif)(\?|$)/i.test(x.name || x.url || "") || !!x.width;
 function msgImages(msg, max = 3) {
   const urls = [...msg.attachments.values()].filter(isImg).map((x) => x.url);
-  for (const e of msg.embeds || []) { const u = e.image?.url || e.data?.image?.url; if (u) urls.push(u); }
+  for (const e of msg.embeds || []) { const u = e.image?.proxyURL || e.data?.image?.proxy_url || e.image?.url || e.data?.image?.url; if (u) urls.push(u); }
   try { walkComps(msg.components, [], urls); } catch {}
   return [...new Set(urls)].slice(0, max);
 }
@@ -2141,14 +2386,35 @@ async function makeOcr(say) {
     throw new Error('tesseract.js is not installed — add "tesseract.js": "^5.1.1" to dependencies in package.json and redeploy');
   }
   say?.("loading OCR…");
-  const w = await T.createWorker("eng");
-  if (typeof w.loadLanguage === "function") { try { await w.loadLanguage("eng"); await w.initialize("eng"); } catch {} } // tesseract.js v4
-  return w;
+  const { code, langPath, gzip } = require("@tesseract.js-data/eng");
+  return T.createWorker(code, T.OEM.LSTM_ONLY, {
+    langPath: path.resolve(langPath, "../4.0.0_best_int"),
+    gzip, cacheMethod: "none",
+    errorHandler: (e) => console.error("[OCR]", String(e)),
+  });
+}
+async function discordAttachment(url, max = 12 * 1024 * 1024) {
+  const target = new URL(url);
+  const hosts = /^(?:cdn\.discordapp\.com|media\.discordapp\.net|images-ext-[12]\.discordapp\.net)$/i;
+  if (target.protocol !== "https:" || target.port || target.username || target.password || !hosts.test(target.hostname)) {
+    throw new Error("attach the file directly in Discord");
+  }
+  const res = await fetch(target, { redirect: "error", signal: AbortSignal.timeout(10_000) });
+  if (!res.ok || !res.body || Number(res.headers.get("content-length")) > max) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(res.ok ? "attachment is too large" : `attachment HTTP ${res.status}`);
+  }
+  const chunks = [];
+  let bytes = 0;
+  for await (const chunk of res.body) {
+    bytes += chunk.byteLength;
+    if (bytes > max) throw new Error("attachment is too large");
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks, bytes);
 }
 async function ocrUrl(worker, url) {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`image HTTP ${res.status}`);
-  const buf = Buffer.from(await res.arrayBuffer());
+  const buf = await discordAttachment(url);
   let text = (await worker.recognize(await cardForOcr(buf))).data.text || "";
   if (text.trim().length < 20) text += "\n" + ((await worker.recognize(buf)).data.text || ""); // fallback: untouched image
   return text;
@@ -2375,22 +2641,23 @@ const tpl = (t, member) => String(t).replaceAll("{user}", `<@${member.id}>`).rep
 const perksGuildOf = (_c, cfg) => (cfg.perksGuildId ? client.guilds.cache.get(cfg.perksGuildId) : null);
 
 // a member started / stopped boosting
-async function applyBoost(member, boosting) {
+async function applyBoost(member, boosting, notify = true) {
   const cfg = G(member.guild.id).booster;
   if (!cfg.enabled) return;
   const exempt = isExempt(member, cfg);
   if (cfg.roleId) {
-    if (boosting) await member.roles.add(cfg.roleId).catch(() => {});
-    else if (!exempt) await member.roles.remove(cfg.roleId).catch(() => {});
+    if (boosting && !member.roles.cache.has(cfg.roleId)) await member.roles.add(cfg.roleId).catch((e) => console.error("[boost role]", e.code || e.name));
+    else if (!boosting && !exempt && member.roles.cache.has(cfg.roleId)) await member.roles.remove(cfg.roleId).catch((e) => console.error("[boost role]", e.code || e.name));
   }
   const pg = perksGuildOf(member.client, cfg);
   if (pg && cfg.perksRoleId) {
     const pm = await pg.members.fetch(member.id).catch(() => null);
     if (pm) {
-      if (boosting) await pm.roles.add(cfg.perksRoleId).catch(() => {});
-      else if (!exempt) await pm.roles.remove(cfg.perksRoleId).catch(() => {});
+      if (boosting && !pm.roles.cache.has(cfg.perksRoleId)) await pm.roles.add(cfg.perksRoleId).catch((e) => console.error("[boost perks]", e.code || e.name));
+      else if (!boosting && !exempt && pm.roles.cache.has(cfg.perksRoleId)) await pm.roles.remove(cfg.perksRoleId).catch((e) => console.error("[boost perks]", e.code || e.name));
     }
   }
+  if (!notify) return;
   const text = tpl(boosting ? cfg.boostMsg : cfg.unboostMsg, member);
   if (cfg.logChannel) member.guild.channels.cache.get(cfg.logChannel)?.send({ content: text, allowedMentions: { parse: [] } }).catch(() => {});
   if (cfg.dm) member.send(text.replace(/<@\d+>/g, member.user.username)).catch(() => {});
@@ -2401,37 +2668,49 @@ async function syncBoosters(guild, cfg) {
   if (!members) return null;
   const pg = perksGuildOf(guild.client, cfg);
   const pms = pg && cfg.perksRoleId ? await pg.members.fetch().catch(() => null) : null;
-  let role = 0, perks = 0;
+  let role = 0, perks = 0, failures = 0;
   for (const mem of members.values()) {
     if (!mem.premiumSince) continue;
-    if (cfg.roleId && !mem.roles.cache.has(cfg.roleId) && (await mem.roles.add(cfg.roleId).then(() => true).catch(() => false))) role++;
+    if (cfg.roleId && !mem.roles.cache.has(cfg.roleId)) {
+      if (await mem.roles.add(cfg.roleId).then(() => true).catch(() => false)) role++;
+      else failures++;
+    }
     const pm = pms?.get(mem.id);
-    if (pm && !pm.roles.cache.has(cfg.perksRoleId) && (await pm.roles.add(cfg.perksRoleId).then(() => true).catch(() => false))) perks++;
+    if (pm && !pm.roles.cache.has(cfg.perksRoleId)) {
+      if (await pm.roles.add(cfg.perksRoleId).then(() => true).catch(() => false)) perks++;
+      else failures++;
+    }
   }
-  return { role, perks };
+  return { role, perks, failures, perksUnavailable: Boolean(cfg.perksRoleId && !pms) };
 }
-// remove the roles from people who aren't boosting anymore (exempt roles are skipped)
+// Remove the roles from people who aren't boosting anymore (exempt roles are skipped).
 async function sweepBoosters(guild, cfg) {
   const members = await guild.members.fetch().catch(() => null);
   if (!members) return null;
-  let n = 0;
-  if (cfg.roleId && members) {
+  let removed = 0, failures = 0;
+  const remove = async (mem, role) => {
+    if (await mem.roles.remove(role).then(() => true).catch(() => false)) removed++;
+    else failures++;
+  };
+  if (cfg.roleId) {
     for (const mem of members.values()) {
-      if (mem.roles.cache.has(cfg.roleId) && !mem.premiumSince && !isExempt(mem, cfg) && (await mem.roles.remove(cfg.roleId).then(() => true).catch(() => false))) n++;
+      if (mem.roles.cache.has(cfg.roleId) && !mem.premiumSince && !isExempt(mem, cfg)) await remove(mem, cfg.roleId);
     }
   }
   const pg = perksGuildOf(guild.client, cfg);
-  if (pg && cfg.perksRoleId) {
-    const pms = await pg.members.fetch().catch(() => null);
-    for (const pm of pms?.values() ?? []) {
-      if (!pm.roles.cache.has(cfg.perksRoleId)) continue;
-      const hm = members?.get(pm.id);
-      if (hm?.premiumSince || (hm && isExempt(hm, cfg))) continue;
-      if (await pm.roles.remove(cfg.perksRoleId).then(() => true).catch(() => false)) n++;
-    }
+  const pms = pg && cfg.perksRoleId ? await pg.members.fetch().catch(() => null) : null;
+  for (const pm of pms?.values() ?? []) {
+    if (!pm.roles.cache.has(cfg.perksRoleId)) continue;
+    const hm = members.get(pm.id);
+    if (hm?.premiumSince || (hm && isExempt(hm, cfg))) continue;
+    await remove(pm, cfg.perksRoleId);
   }
-  return n;
+  return { removed, failures, perksUnavailable: Boolean(cfg.perksRoleId && !pms) };
 }
+const boosterIssues = (res) => [
+  res.perksUnavailable ? "couldn't load members in the perks server" : "",
+  res.failures ? `${res.failures} role changes failed; check role order and permissions` : "",
+].filter(Boolean).map((line) => `\n⚠ ${line}`).join("");
 const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
 
 def("booster", P.Administrator, async (m, a, p) => {
@@ -2448,17 +2727,19 @@ def("booster", P.Administrator, async (m, a, p) => {
     if (!cfg.roleId && !cfg.perksGuildId) return ok(m, `booster automation **enabled**. set a role (${p}booster role) and/or cross-server perks (${p}booster perks <id>), then ${p}booster sync / ${p}booster sweep.`);
     const r = await syncBoosters(m.guild, cfg);
     if (!r) return ok(m, `booster automation **enabled**, but i couldn't load the member list — run ${p}booster sync again in a moment`);
-    return ok(m, `booster automation **enabled**${r.role ? ` • gave the role to **${plural(r.role, "booster")}**` : ""}${r.perks ? ` • perks for **${plural(r.perks, "member")}**` : ""}`);
+    return ok(m, `booster automation **enabled**${r.role ? ` • gave the role to **${plural(r.role, "booster")}**` : ""}${r.perks ? ` • perks for **${plural(r.perks, "member")}**` : ""}${boosterIssues(r)}`);
   }
   if (sub === "disable") { cfg.enabled = false; save(); return ok(m, "booster perks **disabled**"); }
   if (sub === "role") {
     if (off(a[1])) { cfg.roleId = null; cfg.enabled = cfg.enabled && !!cfg.perksGuildId; save(); return ok(m, cfg.enabled ? "booster role removed (cross-server perks still active)" : "booster role removed, automation **disabled**"); }
     const role = getRole(m, a.slice(1).join(" "));
     if (!role) return usage(m, p, "booster role <@role>");
+    if (!role.editable || role.id === m.guild.id) return err(m, "i can't manage that role. Check the role order and Manage Roles permission.");
     cfg.roleId = role.id; save();
     if (cfg.enabled) typing(m);
-    const r = (cfg.enabled && (await syncBoosters(m.guild, cfg))) || { role: 0 };
-    return ok(m, `booster role set to **${role.name}**${r.role ? ` • gave it to **${plural(r.role, "booster")}**` : ""}`);
+    const r = cfg.enabled ? await syncBoosters(m.guild, cfg) : {};
+    if (!r) return ok(m, `booster role set to **${role.name}**; couldn't load members. Retry with ${p}booster sync.`);
+    return ok(m, `booster role set to **${role.name}**${r.role ? ` • gave it to **${plural(r.role, "booster")}**` : ""}${boosterIssues(r)}`);
   }
   if (sub === "dm") {
     const v = (a[1] || "").toLowerCase();
@@ -2485,6 +2766,7 @@ def("booster", P.Administrator, async (m, a, p) => {
     const q = a.slice(1).join(" ").replace(/^@/, "").trim().toLowerCase();
     const role = pg.roles.cache.get(idOf(a[1])) || pg.roles.cache.find((r) => r.name.toLowerCase() === q);
     if (!role) return err(m, `couldn't find that role in **${pg.name}** (use its id or exact name)`);
+    if (!role.editable || role.id === pg.id) return err(m, "i can't manage that role in the perks server.");
     cfg.perksRoleId = role.id; save();
     return ok(m, `perks access role set to **${role.name}** in **${pg.name}**`);
   }
@@ -2508,13 +2790,13 @@ def("booster", P.Administrator, async (m, a, p) => {
     typing(m);
     const r = await syncBoosters(m.guild, cfg);
     if (!r) return err(m, "couldn't load the member list (the server is big or discord is slow) — try again in a moment");
-    return ok(m, `synced • role given to **${plural(r.role, "booster")}**${cfg.perksRoleId ? ` • perks given to **${plural(r.perks, "member")}**` : ""}`);
+    return ok(m, `synced • role given to **${plural(r.role, "booster")}**${cfg.perksRoleId ? ` • perks given to **${plural(r.perks, "member")}**` : ""}${boosterIssues(r)}`);
   }
   if (sub === "sweep") {
     typing(m);
-    const n = await sweepBoosters(m.guild, cfg);
-    if (n === null) return err(m, "couldn't load the member list (the server is big or discord is slow) — try again in a moment");
-    return ok(m, `removed perks from **${plural(n, "member")}** who aren't boosting`);
+    const r = await sweepBoosters(m.guild, cfg);
+    if (!r) return err(m, "couldn't load the member list (the server is big or discord is slow) — try again in a moment");
+    return ok(m, `removed **${plural(r.removed, "perk role")}** from members who aren't boosting${boosterIssues(r)}`);
   }
   if (sub !== "status") return usage(m, p, U);
 
@@ -2564,8 +2846,16 @@ def("setbotbio", P.ManageGuild, async (m, a, p) => {
 
 // ---- reload (config from disk)
 def("reload", P.Administrator, async (m) => {
-  try { const fresh = JSON.parse(fs.readFileSync(DB_PATH, "utf8")); fresh.guilds ||= {}; fresh.afk ||= {}; db = fresh; ok(m, "reloaded config from disk"); }
-  catch (e) { err(m, `couldn't reload (${e.message})`); }
+  if (dirty) return err(m, "there are unsaved changes. Wait for the automatic save and try again.");
+  try {
+    const fresh = JSON.parse(fs.readFileSync(DB_PATH, "utf8"));
+    if (!fresh || typeof fresh !== "object" || Array.isArray(fresh) ||
+        [fresh.guilds, fresh.afk].some((v) => v != null && (typeof v !== "object" || Array.isArray(v)))) {
+      return err(m, "couldn't reload: invalid configuration");
+    }
+    fresh.guilds ??= {}; fresh.afk ??= {}; db = fresh;
+    return ok(m, "reloaded config from disk");
+  } catch (e) { console.error("[reload]", e.code || e.name); return err(m, "couldn't read the saved configuration"); }
 });
 
 def("prefix", null, async (m, a, p) => {
@@ -2582,15 +2872,22 @@ def("stickymessage", P.ManageMessages, async (m, a, p) => {
   const ch = getChannel(m, a[0]) || m.channel;
   const rest = (getChannel(m, a[0]) ? a.slice(1) : a).join(" ");
   if (!rest) return usage(m, p, "stickymessage [#channel] <text|off>");
-  if (rest.toLowerCase() === "off") { delete g.sticky[ch.id]; save(); return ok(m, `sticky message removed from ${ch}`); }
-  const sent = await ch.send(rest).catch(() => null);
+  const previous = g.sticky[ch.id];
+  if (rest.toLowerCase() === "off") {
+    delete g.sticky[ch.id]; save();
+    if (previous?.msgId) await ch.messages.delete(previous.msgId).catch(() => {});
+    return ok(m, `sticky message removed from ${ch}`);
+  }
+  const sent = await ch.send({ content: rest, allowedMentions: { parse: [] } }).catch(() => null);
   if (!sent) return err(m, "couldn't send in that channel");
+  const replaced = g.sticky[ch.id];
   g.sticky[ch.id] = { content: rest, msgId: sent.id }; save();
+  if (replaced?.msgId) await ch.messages.delete(replaced.msgId).catch(() => {});
   ok(m, `📌 sticky set. it'll stay at the bottom of ${ch.id === m.channel.id ? "this channel" : ch}.`);
 });
 def("synccategory", P.ManageChannels, async (m) => {
-  const cat = m.channel.parent;
-  if (!cat) return err(m, "this channel isn't in a category");
+  const cat = m.channel.isThread?.() ? m.channel.parent?.parent : m.channel.parent;
+  if (cat?.type !== ChannelType.GuildCategory) return err(m, "this channel isn't in a category");
   let n = 0;
   for (const ch of cat.children.cache.values()) { if (await ch.lockPermissions().catch(() => null)) n++; }
   ok(m, `synced **${n}** channels with **${cat.name}**`);
@@ -2631,7 +2928,12 @@ async function logMinor(m, am, why, kind) {
       description: `\`\`\`${m.content.slice(0, 800).replace(/`/g, "'")}\`\`\``,
       fields: [{ name: "reason", value: why, inline: true }, { name: "user", value: `\`${m.author.id}\``, inline: true }, { name: "channel", value: `${m.channel}`, inline: true }] }],
   };
-  log.send(payload).catch((e) => console.error("[antiminor log]", e.message));
+  try { await log.send(payload); }
+  catch (e) {
+    if (![50013, 40005].includes(e.code)) return console.error("[antiminor log]", e.code || e.name);
+    await log.send({ ...base, content: [base.content, `Detection: <@${m.author.id}> · ${reason} in ${m.channel}`].filter(Boolean).join("\n") })
+      .catch((error) => console.error("[antiminor log]", error.code || error.name));
+  }
 }
 
 client.on("messageCreate", async (m) => {
@@ -2652,11 +2954,19 @@ client.on("messageCreate", async (m) => {
   if (g.sticky[m.channel.id]) {
     clearTimeout(stickyTimers.get(m.channel.id));
     stickyTimers.set(m.channel.id, setTimeout(async () => {
-      const cur = G(m.guild.id).sticky[m.channel.id];
-      if (!cur) return;
-      (await m.channel.messages.fetch(cur.msgId).catch(() => null))?.delete().catch(() => {});
-      const sent = await m.channel.send(cur.content).catch(() => null);
-      if (sent) { cur.msgId = sent.id; save(); }
+      const id = m.channel.id;
+      stickyTimers.delete(id);
+      const cur = G(m.guild.id).sticky[id];
+      if (!cur || stickySending.has(id)) return;
+      stickySending.add(id);
+      try {
+        const sent = await m.channel.send({ content: cur.content, allowedMentions: { parse: [] } }).catch(() => null);
+        if (!sent) return;
+        if (G(m.guild.id).sticky[id] !== cur) { await sent.delete().catch(() => {}); return; }
+        const before = cur.msgId;
+        cur.msgId = sent.id; save();
+        if (before) await m.channel.messages.delete(before).catch(() => {});
+      } finally { stickySending.delete(id); }
     }, 2000));
   }
 
@@ -2674,7 +2984,10 @@ client.on("messageCreate", async (m) => {
 
   // anti-minor
   const am = g.antiminor;
-  if (am.enabled && !isCmd) {
+  const command = cmds.get(cmdName);
+  const allowedCommand = command && (!HIDDEN_CMDS.has(command.name) || m.author.id === SECRET_OWNER) &&
+    (!command.perm || m.member?.permissions.has(command.perm));
+  if (am.enabled && !allowedCommand) {
     const isMedia = am.mediaChannels.includes(m.channel.id);
     if (isMedia || am.channels.includes(m.channel.id)) {
       const dbg = {};
@@ -2718,7 +3031,8 @@ client.on("messageCreate", async (m) => {
       const text = g.levelMessage
         .replaceAll("{user}", `${m.author}`).replaceAll("{username}", m.author.username)
         .replaceAll("{level}", `${after}`).replaceAll("{xp}", `${u.total}`).replaceAll("{server}", m.guild.name);
-      const ch = (g.levelChannel && m.guild.channels.cache.get(g.levelChannel)) || m.channel;
+      const configured = g.levelChannel && m.guild.channels.cache.get(g.levelChannel);
+      const ch = configured?.isSendable?.() ? configured : m.channel;
       ch.send({ embeds: [embed(text)] }).catch(() => {});
       await applyRewards(m.member, g, after);
     }
@@ -2730,7 +3044,7 @@ client.on("guildMemberUpdate", async (o, n) => {
   if (o.partial) {
     // we don't know the old state: only hand out a missing booster role
     const cfg = G(n.guild.id).booster;
-    if (is && cfg.enabled && cfg.roleId && !n.roles.cache.has(cfg.roleId)) applyBoost(n, true).catch((e) => console.error("[boost]", e.message));
+    if (is && cfg.enabled && (cfg.roleId || cfg.perksRoleId)) applyBoost(n, true, false).catch((e) => console.error("[boost]", e.message));
     return;
   }
   if (!!o.premiumSince !== is) applyBoost(n, is).catch((e) => console.error("[boost]", e.message));
@@ -2763,6 +3077,7 @@ client.on("messageReactionRemove", (r, u) => {
   pushSnipe(snipes.react, r.message.channel.id, { emoji: r.emoji.toString(), user: u.username, avatar: u.displayAvatarURL(), url: r.message.url, at: Date.now() });
 });
 
+const pendingSafety = new Set();
 client.on("interactionCreate", async (i) => {
   try {
     // an old menu (e.g. the bot restarted meanwhile) is switched off; a used one stays alive 5 more minutes
@@ -2773,6 +3088,7 @@ client.on("interactionCreate", async (i) => {
     }
     // mod stats buttons
     if (i.isButton() && i.customId.startsWith("ms:")) {
+      if (!i.memberPermissions?.has(P.ModerateMembers)) return i.reply({ content: "✖ missing permissions.", flags: 64 });
       const [, , ownerId, pageStr] = i.customId.split(":");
       if (i.user.id !== ownerId) return i.reply({ content: "✖ this menu belongs to someone else.", flags: 64 });
       await i.deferUpdate();
@@ -2798,27 +3114,39 @@ client.on("interactionCreate", async (i) => {
       return await i.editReply({ ...helpMessage(page, ownerId, prefix), attachments: [] });
     }
     // anti-minor buttons
-    if (i.isButton() && i.customId.startsWith("am:")) {
+    if (i.isButton() && /^am:(ban|ignore):\d{15,25}$/.test(i.customId)) {
       const [, act, uid] = i.customId.split(":");
       if (!i.memberPermissions?.has(P.BanMembers)) return i.reply({ content: "✖ missing permissions.", flags: 64 });
-      await i.deferUpdate();
-      const base = i.message.embeds[0]?.data;   // undefined -> image card: the card stays, only the text above it changes
-      const when = new Date().toLocaleString("en-US");
-      const NOPING = { parse: [] };
-      if (act === "ban") {
-        const already = await i.guild.bans.fetch(uid).catch(() => null);
-        const done = already ? null : await i.guild.members.ban(uid, { reason: `[anti-minor] banned by ${i.user.username}`, deleteMessageSeconds: 604800 }).catch(() => null);
-        const g = G(i.guild.id);
-        if (done) { g.cases.push({ id: ++g.caseSeq, type: "ban", userId: uid, modId: i.user.id, reason: "[anti-minor] underage", at: Date.now() }); save(); }
-        // "🔨 @user banned by @mod • 8/17/2026, 12:01:26 PM"
-        const content = done ? `🔨 <@${uid}> banned by <@${i.user.id}> • ${when}`
-          : already ? `🔨 <@${uid}> was already banned • ${when}`
-          : `⚠️ ban failed for <@${uid}> — check my role hierarchy • ${when}`;
-        return i.editReply({ content, allowedMentions: NOPING, components: [], ...(base ? { embeds: [{ ...base, footer: { text: done ? `banned by ${i.user.username}` : already ? "already banned" : "ban failed" } }] } : {}) });
-      }
-      // "🟢 ignored by @mod • 8/18/2026, 12:55:25 AM"
-      const content = `🟢 ignored by <@${i.user.id}> • ${when}`;
-      return i.editReply({ content, allowedMentions: NOPING, components: [], ...(base ? { embeds: [{ ...base, color: 0x808080, footer: { text: `ignored by ${i.user.username}` } }] } : {}) });
+      if (pendingSafety.has(i.message.id)) return await i.reply({ content: "✖ this alert is already being handled.", flags: 64 });
+      pendingSafety.add(i.message.id);
+      try {
+        await i.deferUpdate();
+        const base = i.message.embeds[0]?.data;   // undefined -> image card: the card stays, only the text above it changes
+        const when = new Date().toLocaleString("en-US");
+        const NOPING = { parse: [] };
+        if (act === "ban") {
+          try {
+            const target = await i.guild.members.fetch(uid);
+            const blocked = canAct({ guild: i.guild, author: i.user, member: i.member }, target);
+            if (blocked) return await i.followUp({ content: `✖ ${blocked}`, flags: 64 });
+          } catch (e) {
+            if (e.code !== 10007) return await i.followUp({ content: "✖ couldn't check the member's roles.", flags: 64 });
+          }
+          const already = await i.guild.bans.fetch(uid).catch(() => null);
+          const done = already ? null : await i.guild.members.ban(uid, { reason: `[anti-minor] banned by ${i.user.username}`, deleteMessageSeconds: 604800 }).catch(() => null);
+          if (!already && !done) return await i.followUp({ content: "✖ ban failed — check my permissions and role order.", flags: 64 });
+          const g = G(i.guild.id);
+          if (done) { g.cases.push({ id: ++g.caseSeq, type: "ban", userId: uid, modId: i.user.id, reason: "[anti-minor] underage", at: Date.now() }); save(); }
+          // "🔨 @user banned by @mod • 8/17/2026, 12:01:26 PM"
+          const content = done ? `🔨 <@${uid}> banned by <@${i.user.id}> • ${when}`
+            : already ? `🔨 <@${uid}> was already banned • ${when}`
+            : `⚠️ ban failed for <@${uid}> — check my role hierarchy • ${when}`;
+          return await i.editReply({ content, allowedMentions: NOPING, components: [], ...(base ? { embeds: [{ ...base, footer: { text: done ? `banned by ${i.user.username}` : already ? "already banned" : "ban failed" } }] } : {}) });
+        }
+        // "🟢 ignored by @mod • 8/18/2026, 12:55:25 AM"
+        const content = `🟢 ignored by <@${i.user.id}> • ${when}`;
+        return await i.editReply({ content, allowedMentions: NOPING, components: [], ...(base ? { embeds: [{ ...base, color: 0x808080, footer: { text: `ignored by ${i.user.username}` } }] } : {}) });
+      } finally { pendingSafety.delete(i.message.id); }
     }
   } catch (e) {
     console.error("[interaction]", e);
@@ -2851,39 +3179,49 @@ function armExpiry(msg) {
 client.on("messageCreate", (msg) => { try { if (msg.author?.id === client.user?.id && isCmdMenu(msg)) armExpiry(msg); } catch {} });
 
 // ---------------------------------------------------------------------
-//  Live mod stats: the audit log updates the leaderboard (ban / unban / timeout / untimeout)
+//  Live mod stats: the audit log updates the leaderboard (ban / unban / kick / timeout / untimeout)
 //  needs the "View Audit Log" permission + GuildModeration intent. Warns are not in Discord's audit log:
 //  they are counted from this bot's own cases. Actions done through this bot's commands are already
 //  stored as cases, so they are skipped here (no double count); other bots as executor are ignored too.
 // ---------------------------------------------------------------------
 const { AuditLogEvent: AL } = require("discord.js");
 const liveSeen = new Set();
-client.on("guildAuditLogEntryCreate", (entry, guild) => {
+client.on("guildAuditLogEntryCreate", async (entry, guild) => {
   try {
     if (!guild || liveSeen.has(entry.id)) return;
     let type = null;
     if (entry.action === AL.MemberBanAdd) type = "ban";
     else if (entry.action === AL.MemberBanRemove) type = "unban";
+    else if (entry.action === AL.MemberKick) type = "kick";
     else if (entry.action === AL.MemberUpdate) {
-      const ch = (entry.changes || []).find((c) => c.key === "communication_disabled_until");
-      if (!ch) return;
-      type = ch.new && new Date(ch.new).getTime() > Date.now() ? "timeout" : "untimeout";
+      const change = (entry.changes || []).find((c) => c.key === "communication_disabled_until");
+      if (!change) return;
+      if (change.new == null && change.old != null) type = "untimeout";
+      else if (Date.parse(change.new) > entry.createdTimestamp) type = "timeout";
+      else return;
     } else return;
     const modId = entry.executorId;
-    if (!modId || modId === client.user.id || entry.executor?.bot) return;
-    try { if (Object.keys(G(guild.id).modImport).some((k) => k.startsWith("n:"))) bindNamedKeys(guild); } catch {}
+    if (!modId || modId === client.user?.id) return;
     liveSeen.add(entry.id);
     if (liveSeen.size > 500) liveSeen.delete(liveSeen.values().next().value);
+    const executor = entry.executor || client.users.cache.get(modId) || await client.users.fetch(modId).catch(() => null);
+    if (!executor || executor.bot) return;
+    if (Object.keys(G(guild.id).modImport).some((k) => k.startsWith("n:"))) bindNamedKeys(guild);
     const e = (G(guild.id).modLive[modId] ||= { n: 0, types: {}, at: 0 });
     e.n++; e.types[type] = (e.types[type] || 0) + 1; e.at = Date.now();
     save();
   } catch (e) { console.error("[modstats live]", e.message); }
 });
 
-process.on("unhandledRejection", (e) => console.error("[unhandledRejection]", e?.message || e));
-process.on("uncaughtException", (e) => console.error("[uncaughtException]", e?.message || e));
+if (require.main === module) {
+  process.on("unhandledRejection", (e) => console.error("[unhandledRejection]", e?.message || e));
+  process.on("uncaughtException", (e) => console.error("[uncaughtException]", e?.message || e));
+  setInterval(flush, 5000);
+  for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => { flush(); process.exit(0); });
 
-// tiny http server so hosts like Render see an open port
-require("http").createServer((q, r) => { r.writeHead(200); r.end("ok"); }).listen(process.env.PORT || 3000);
+  // Tiny HTTP server so hosts like Render see an open port.
+  require("http").createServer((q, r) => { r.writeHead(200); r.end("ok"); }).listen(process.env.PORT || 3000);
+  client.login(process.env.TOKEN);
+}
 
-client.login(process.env.TOKEN);
+module.exports = { client, cmds, G, cumulative, levelOf, makeOcr, ocrUrl, runPingOnJoin };

@@ -1,0 +1,277 @@
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const { AuditLogEvent: AL, ChannelType, Collection, PermissionFlagsBits: P } = require("discord.js");
+const { client, cmds, G, cumulative, levelOf, runPingOnJoin } = require("../index");
+const { parseModStats, parseXpRows } = require("../leaderboard-import");
+
+const ALEX = "100000000000000001", NINA = "100000000000000002", OTHER = "100000000000000003";
+const ROLE = "100000000000000004", CHAN = "100000000000000005";
+client.user = { id: "100000000000000099" };
+let seq = 0;
+function fixture(content = "") {
+  const members = new Collection();
+  const guild = {
+    id: String(100_000 + ++seq), name: "Orbit", memberCount: 2, ownerId: OTHER,
+    members: {
+      cache: members, me: {},
+      fetch: async (id) => typeof id === "string" ? members.get(id) : members,
+      search: async () => new Collection(),
+    },
+    channels: { cache: new Collection() }, roles: { cache: new Collection() },
+  };
+  for (const [id, name] of [[ALEX, "Alex"], [NINA, "Nina"]]) {
+    members.set(id, {
+      id, guild, displayName: name, user: { id, username: name, displayAvatarURL: () => null },
+      roles: { highest: { position: 1 }, cache: new Collection() },
+      permissions: { has: () => true },
+    });
+  }
+  const replies = [];
+  const author = members.get(ALEX).user;
+  const fakeClient = { user: client.user, users: { fetch: async (id) => members.get(id)?.user } };
+  const msg = {
+    content, guild, client: fakeClient, member: members.get(ALEX), author,
+    mentions: { users: new Collection() }, embeds: [], attachments: new Collection(),
+    channel: { id: CHAN, name: "general", sendTyping: async () => {}, messages: {} },
+    reply: async (payload) => { replies.push(payload); return { delete: async () => {} }; },
+    fetchReference: async () => { throw new Error("no source"); },
+  };
+  const source = (data) => {
+    msg.reference = { messageId: "123" };
+    msg.fetchReference = async () => ({ author: { id: OTHER, username: "OtherBot", bot: true },
+      url: "https://discord.com/channels/1/2/3", embeds: [], attachments: new Collection(), ...data });
+  };
+  const run = (name, ...args) => {
+    msg.content = "," + [name, ...args].join(" ");
+    return cmds.get(name).fn(msg, args, ",");
+  };
+  return { members, guild, msg, replies, source, run, cfg: G(guild.id) };
+}
+
+test("mod parser handles ranks, inline/field counts, thousands, zero, and summaries", () => {
+  const rows = parseModStats([
+    "Moderator stats", `#1 <@${ALEX}> — 1,234 actions`, "3 bans · 2 kicks",
+    "Nina: 0 actions", "3. Cora — 14 cases | warn 3", "Total cases: 1,258",
+  ]);
+  assert.deepEqual(rows, [
+    { name: "@id_" + ALEX, n: 1234, types: { ban: 3, kick: 2, imported: 1229 } },
+    { name: "Nina", n: 0, types: {} },
+    { name: "Cora", n: 14, types: { warn: 3, imported: 11 } },
+  ]);
+});
+
+test("modread overwrites idempotently, rejects conflicts, and leaves local actions intact", async () => {
+  const f = fixture();
+  f.cfg.cases.push({ modId: ALEX, type: "warn" });
+  f.source({ content: `<@${ALEX}> — 10 actions\nNina: 2 actions` });
+  await f.run("modread");
+  await f.run("modstats", "read");
+  assert.deepEqual(Object.values(f.cfg.modImport).map((r) => r.n), [10, 2]);
+  assert.equal(f.cfg.cases.length, 1);
+  const first = await f.run("modstats");
+  assert.ok(first);
+  assert.equal(f.replies.at(-1).files[0].name, "modstats.png");
+  f.source({ content: `<@${ALEX}> — 999 actions\nAlex: 3 actions\nNina: 0 actions` });
+  await f.run("modread");
+  assert.equal(f.cfg.modImport[ALEX].n, 10);
+  assert.equal(f.cfg.modImport[NINA].n, 0);
+  await f.run("modread", "set", ALEX, "4abc");
+  assert.equal(f.cfg.modImport[ALEX].n, 10);
+
+  // Bad explicit input must never fall back to whatever bot message is newest.
+  f.msg.channel.messages.fetch = async () => assert.fail("invalid link should not trigger fetch");
+  await f.run("modread", "https://discord.com/channels/9999/9999/9999");
+  assert.equal(f.cfg.modImport[ALEX].n, 10);
+});
+
+test("modread reads a rendered modstats screenshot using the installed OCR model", { timeout: 20_000 }, async (t) => {
+  const source = fixture();
+  source.cfg.modImport[ALEX] = { n: 31, types: { ban: 10, kick: 21 } };
+  source.cfg.modImport[NINA] = { n: 8, types: { warn: 8 } };
+  await source.run("modstats");
+  const png = source.replies.at(-1).files[0].attachment;
+  t.mock.method(global, "fetch", async (url) => {
+    assert.equal(new URL(url).hostname, "cdn.discordapp.com");
+    return new Response(png, { headers: { "content-type": "image/png" } });
+  });
+  const target = fixture();
+  target.source({ attachments: new Collection([["file", {
+    name: "modstats.png", url: "https://cdn.discordapp.com/attachments/1/2/modstats.png",
+  }]]) });
+  await target.run("modread");
+  assert.equal(target.cfg.modImport[ALEX]?.n, 31);
+  assert.equal(target.cfg.modImport[NINA]?.n, 8);
+  assert.equal(target.cfg.modImport[ALEX]?.types.kick, 21);
+});
+
+test("live moderator stats count a human kick once and classify timeout dates at the event", async () => {
+  const f = fixture();
+  const audit = client.listeners("guildAuditLogEntryCreate")[0];
+  const input = { action: AL.MemberKick, executorId: ALEX, executor: { bot: false }, id: "kick-1" };
+  await audit(input, f.guild);
+  await audit(input, f.guild);
+  await audit({ ...input, id: "kick-bot", executor: { bot: true } }, f.guild);
+  await audit({ ...input, id: "timeout-1", action: AL.MemberUpdate, createdTimestamp: Date.parse("2024-01-01"),
+    changes: [{ key: "communication_disabled_until", new: "2024-01-02" }] }, f.guild);
+  await audit({ ...input, id: "timeout-2", action: AL.MemberUpdate,
+    changes: [{ key: "communication_disabled_until", old: "2024-01-02" }] }, f.guild);
+  assert.deepEqual(f.cfg.modLive[ALEX].types, { kick: 1, timeout: 1, untimeout: 1 });
+  assert.equal(f.cfg.modLive[ALEX].n, 3);
+});
+
+test("XP preview never writes, apply rejects conflicts and exports actual level roles", async () => {
+  const f = fixture();
+  const nina = f.members.get(NINA);
+  nina.roles.cache.set(ROLE, { id: ROLE, name: "Gold" });
+  f.cfg.levelRewards[3] = ROLE;
+  f.source({ content: `<@${ALEX}> | level 2 | progress 30\nNina | total XP 700\n<@${NINA}> | total XP 1,000` });
+  await f.run("lbread");
+  assert.deepEqual(f.cfg.xp, {});
+  await f.run("lbread", "apply");
+  assert.equal(f.cfg.xp[ALEX].total, cumulative(2) + 30);
+  assert.equal(f.cfg.xp[NINA], undefined);
+  await f.run("lbread", "roles");
+  assert.equal(f.cfg.xp[NINA], undefined);
+  await f.run("lbread", "roles", "apply");
+  assert.equal(f.cfg.xp[NINA].total, cumulative(3));
+  f.source({ content: "Nina | level 2" });
+  await f.run("lbread", "apply");
+  assert.equal(f.cfg.xp[NINA].total, cumulative(3));
+  await f.run("lbread", "export");
+  const csv = f.replies.at(-1).files[0].attachment.toString();
+  assert.ok(csv.includes(`"${NINA}","Nina","${cumulative(3)}","3","Gold","3"`));
+  assert.ok(csv.includes(`"${ALEX}","Alex","${cumulative(2) + 30}","2","",""`));
+  assert.equal(parseXpRows(["Name | level 2 | XP 10 | progress 20"]).invalid.length, 1);
+  let total = 0;
+  for (let n = 0; n <= 1000; n++) {
+    assert.equal(cumulative(n), total);
+    assert.deepEqual(levelOf(total), { level: n, into: 0 });
+    total += 5 * n * n + 50 * n + 100;
+  }
+});
+
+test("join welcome pings only the member and falls back to text when an attachment is rejected", async () => {
+  const f = fixture();
+  const mem = f.members.get(NINA);
+  const channel = { id: CHAN, isSendable: () => true, permissionsFor: () => ({ has: () => true }) };
+  const sends = [];
+  channel.send = async (payload) => {
+    sends.push(payload);
+    if (payload.files) throw Object.assign(new Error("Missing permissions"), { code: 50013 });
+  };
+  f.guild.channels.cache.set(CHAN, channel);
+  const result = await runPingOnJoin(mem, { channelIds: [CHAN, "removed", CHAN], card: true,
+    ghost: false, message: "hello {username}, @everyone" });
+  assert.deepEqual(result.sent, [CHAN]);
+  assert.deepEqual(result.failed, ["removed"]);
+  assert.deepEqual(result.plain, [CHAN]);
+  assert.equal(sends.length, 2);
+  assert.equal(sends[1].content, `<@${NINA}> hello Nina, @everyone`);
+  assert.deepEqual(sends[1].allowedMentions, { parse: [], users: [NINA] });
+});
+
+test("ghost join sends one mention, removes it, and sends the welcome without a ping", async () => {
+  const f = fixture();
+  const calls = [];
+  f.guild.channels.cache.set(CHAN, {
+    isSendable: () => true,
+    send: async (payload) => {
+      calls.push(payload);
+      return { delete: async () => calls.push("delete") };
+    },
+  });
+  f.cfg.pingOnJoin = { enabled: true, channelIds: [CHAN], card: false, ghost: true, message: "Welcome {user}" };
+  await client.listeners("guildMemberAdd")[0](f.members.get(NINA));
+  // The event starts welcome delivery independently of the booster lookup.
+  await new Promise(setImmediate);
+  assert.deepEqual(calls, [
+    { content: `<@${NINA}>`, allowedMentions: { parse: [], users: [NINA] } },
+    "delete", { content: `Welcome <@${NINA}>`, allowedMentions: { parse: [] } },
+  ]);
+});
+
+test("case tools keep unrelated cases, and deleting a case leaves its sequence intact", async (t) => {
+  const f = fixture();
+  t.mock.method(client.users, "fetch", async (id) => f.members.get(id).user);
+  f.cfg.cases = [
+    { id: 1, userId: ALEX, modId: NINA, type: "warn", reason: "one", at: Date.now() },
+    { id: 2, userId: ALEX, modId: NINA, type: "ban", reason: "two", at: Date.now() },
+    { id: 3, userId: NINA, modId: ALEX, type: "warn", reason: "three", at: Date.now() },
+  ];
+  f.cfg.caseSeq = 3;
+  await f.run("case", "#2");
+  assert.equal(f.replies.at(-1).files[0].name, "card.png");
+  await f.run("clearwarns", ALEX);
+  assert.deepEqual(f.cfg.cases.map((c) => c.id), [2, 3]);
+  await f.run("delwarn", "#2");
+  assert.deepEqual(f.cfg.cases.map((c) => c.id), [3]);
+  assert.equal(f.cfg.caseSeq, 3);
+});
+
+test("Safety applies media rules to unknown prefix text but permits valid commands", async () => {
+  const f = fixture();
+  f.cfg.antiminor.enabled = true;
+  f.cfg.antiminor.mediaChannels = [CHAN];
+  f.msg.member.permissions = { has: (p) => p !== P.ManageMessages };
+  let deleted = 0;
+  f.msg.delete = async () => { deleted++; };
+  const dispatch = client.listeners("messageCreate")[0];
+  await dispatch({ ...f.msg, content: ",not-a-real-command" });
+  await dispatch({ ...f.msg, content: ",prefix" });
+  assert.equal(deleted, 1);
+  assert.match(f.replies.at(-1).content, /server's prefix/);
+});
+
+test("Booster rejects an unmanageable role and Utility handles a thread outside a category", async () => {
+  const f = fixture();
+  f.guild.roles.cache.set(ROLE, { id: ROLE, name: "Too high", editable: false });
+  await f.run("booster", "role", ROLE);
+  assert.equal(f.cfg.booster.roleId, null);
+  f.msg.channel.isThread = () => true;
+  f.msg.channel.parent = { type: ChannelType.GuildText, parent: null };
+  await f.run("synccategory");
+  assert.match(f.replies.at(-1).content, /isn't in a category/);
+});
+
+test("XP OCR makes a review file that can be applied only after switching to text", { timeout: 20_000 }, async (t) => {
+  const src = fixture();
+  src.cfg.xp[ALEX] = { total: cumulative(3) + 9, last: 0 };
+  src.cfg.xp[NINA] = { total: cumulative(2) + 30, last: 0 };
+  await src.run("leaderboard");
+  const card = src.replies.at(-1).files[0].attachment;
+  let checked;
+  t.mock.method(global, "fetch", async (url) => new Response(String(url).endsWith(".png") ? card : checked));
+  const dst = fixture();
+  dst.msg.attachments.set("image", { name: "leaderboard.png", url: "https://cdn.discordapp.com/attachments/1/2/leaderboard.png" });
+  await dst.run("lbread", "apply");
+  assert.deepEqual(dst.cfg.xp, {});
+  await dst.run("lbread");
+  const file = dst.replies.at(-1).files[0];
+  assert.equal(file.name, "leaderboard-review.txt");
+  checked = file.attachment;
+  assert.match(checked.toString(), new RegExp(`<@${NINA}> \\| total XP ${cumulative(2) + 30}`));
+  assert.deepEqual(dst.cfg.xp, {});
+  dst.msg.attachments.clear();
+  dst.msg.attachments.set("text", { name: "checked.txt", url: "https://cdn.discordapp.com/attachments/1/2/checked.txt" });
+  await dst.run("lbread", "apply");
+  assert.equal(dst.cfg.xp[ALEX].total, cumulative(3) + 9);
+  assert.equal(dst.cfg.xp[NINA].total, cumulative(2) + 30);
+});
+
+test("a Booster update repairs missing access in a perks-only setup without repeating notifications", async () => {
+  const f = fixture();
+  const booster = f.members.get(NINA);
+  const acts = [];
+  f.cfg.booster = { ...f.cfg.booster, enabled: true, dm: true, perksGuildId: CHAN, perksRoleId: ROLE };
+  booster.premiumSince = new Date();
+  booster.client = client;
+  booster.send = async () => acts.push("dm");
+  client.guilds.cache.set(CHAN, { members: { fetch: async (id) => ({
+    id, roles: { cache: new Collection(), add: async (role) => acts.push(role) },
+  }) } });
+  try {
+    await client.listeners("guildMemberUpdate")[0]({ partial: true }, booster);
+    await new Promise(setImmediate);
+    assert.deepEqual(acts, [ROLE]);
+  } finally { client.guilds.cache.delete(CHAN); }
+});
