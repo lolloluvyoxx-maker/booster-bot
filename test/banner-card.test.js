@@ -11,6 +11,9 @@ const bannerFile = path.join(dir, "banner.png");
 const src = createCanvas(640, 180), sx = src.getContext("2d");
 sx.fillStyle = "#25bee3"; sx.fillRect(0, 0, 640, 180);
 fs.writeFileSync(bannerFile, src.toBuffer("image/png"));
+const redBannerFile = path.join(dir, "red-banner.png");
+sx.fillStyle = "#ed3363"; sx.fillRect(0, 0, 640, 180);
+fs.writeFileSync(redBannerFile, src.toBuffer("image/png"));
 const { cmds, G, runPingOnJoin } = require("../index");
 after(() => fs.rmSync(dir, { recursive: true, force: true }));
 const guildId = "100000000000000011";
@@ -57,6 +60,15 @@ test("a guild banner colors the settings header and keeps card body and layout u
   assert.notDeepEqual(pixel(withBanner, 800, 200), pixel(plain, 800, 200));
   assert.deepEqual(pixel(failed, 800, 200), pixel(plain, 800, 200));
   assert.ok(pixel(withBanner, 800, 200)[2] > pixel(withBanner, 800, 200)[0]);
+});
+
+test("the full-width banner ends at y=316, above the server title", async () => {
+  const blue = fixture(bannerFile), red = fixture(redBannerFile);
+  for (const f of [blue, red]) await cmds.get("antiminor").fn(f.m, [], ",");
+  const a = await imageData(blue.replies[0].files[0]);
+  const b = await imageData(red.replies[0].files[0]);
+  for (const x of [55, 800, 1864]) assert.notDeepEqual(pixel(a, x, 300), pixel(b, x, 300));
+  for (const y of [316, 330, 400]) assert.deepEqual(pixel(a, 800, y), pixel(b, 800, y));
 });
 
 test("welcome cards use the same guild header, without requiring a banner", async () => {
