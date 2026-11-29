@@ -30,4 +30,41 @@ Run `npm test` to verify command dispatch, moderation imports and its OCR, XP im
 - To set up `,pingonjoin`, add the target with `,pingonjoin channel #welcome`, then enable it with `,pingonjoin on`. Run `,pingonjoin test` to see which channels delivered a welcome, which used text because the card was unavailable, and whether ghost ping cleanup failed. The bot needs the privileged **Server Members Intent** to receive join events and permission to send messages in the welcome channel. It needs **Attach Files** there to include a card.
 
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:00d0c2a427224e055f205e8537ddc34c20766754fe60f2fcc2631cddd37502a8 -->
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+### Recover existing levels from Discord roles
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:ee7a02979c9efecdd16a25592bc2a625cdefe287b5fb9edd8bf622f2cd9c771e -->
+
+1. Map each existing level role with `,levelreward map <level> <@role>` if it isn't already configured. This registers the mapping without giving the role to anyone. Use a different role for each level.
+
+<!-- /coderabbit-ai-generated:v1 -->
+2. Run `,levelling sync preview` to see how many members match and how many XP totals would increase.
+3. Run `,levelling sync` to apply the sync. It requires **Manage Server**, and the bot needs the **Server Members Intent** enabled. Both `levelling` and `leveling` follow the server's configured prefix.
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:a64da6dd348040a0c3c1216be8e66205b0a21d36fc60d252c2d6b6eed024c37b -->
+
+If a member has several configured roles, sync uses the highest one. It only increases XP up to the minimum for that level, preserves any higher XP or progress already tracked, and leaves the member's roles unchanged. XP within a level can't be recovered from a role alone. The bot records the recovered reward level so ordinary XP gains continue with later rewards. If the member scan fails or the role configuration changes during the scan, the sync doesn't apply any updates. Leveling must be enabled for members to earn XP from new messages.
+
+### Recover levels from DJK’s announcement channel
+
+1. Copy the user ID of the original DJK bot that posted the announcements. Run `,levelling sync #levels <DJK_ID> preview`.
+2. Check the recognized announcements, current member count, and any linked examples the parser could not verify. Then run `,levelling sync #levels <DJK_ID>` to apply.
+
+The bot reads the channel all the way to the oldest available message. It accepts announcements such as `<@USER_ID> has reached lvl **19**` from the specified bot. It matches real Discord mentions by ID and takes the highest observed level for each current member. Reward mentions at the end of an announcement are ignored. Configured roles still provide a fallback for missing history or a higher confirmed level. Role mappings are optional in channel mode.
+
+Re-running the sync never reduces XP. Deleted announcements, levels that were never posted, and progress within a level cannot be recovered from the channel. An incomplete scan, unreadable source, or ambiguous announcement blocks saves. The bot and command user need **View Channel** and **Read Message History** in the source channel; enable both **Message Content Intent** and **Server Members Intent** for the bot. For a long scan, `,levelling sync cancel` stops it before saving. The scan starts at the newest page available when it begins; re-run if new announcements arrived during the scan.
+
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+
 <!-- /coderabbit-ai-generated:v1 -->

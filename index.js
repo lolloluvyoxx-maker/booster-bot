@@ -24,6 +24,9 @@ const { pages: musicPages, registerMusic } = require("./music");
 
 const { count, MOD_KINDS: MS_KINDS, parseModStats, parseXpRows } = require("./leaderboard-import");
 
+const { LevelSyncError, syncLevelRoles } = require("./level-sync");
+const { readLevelHistory } = require("./level-history");
+
 const PINK = 0xff2d8a;
 
 // ---------------------------------------------------------------------
@@ -42,12 +45,13 @@ db.afk ||= {};
 let dirty = false;
 const save = () => { dirty = true; };
 function flush() {
-  if (!dirty) return;
+  if (!dirty) return true;
   dirty = false;
   try {
     fs.writeFileSync(DB_PATH + ".tmp", JSON.stringify(db, null, 2));
     fs.renameSync(DB_PATH + ".tmp", DB_PATH);
-  } catch (e) { dirty = true; console.error("[save]", e.message); }
+    return true;
+  } catch (e) { dirty = true; console.error("[save]", e.code || e.name); return false; }
 }
 
 const DEFAULTS = () => ({
@@ -118,9 +122,9 @@ const PAGES = {
     ["addxp", "<@user> <amount>", "grant (or, with a negative amount, remove) xp from a member"],
     ["leaderboard", "", "show the server xp leaderboard"],
     ["levelchannel", "<#channel | here>", "choose where level-up messages are sent (`#channel` or `here`)"],
-    ["leveling", "[on|off]", "toggle the leveling system on or off for this server"],
+    ["leveling", "[on|off|sync]", "toggle leveling or recover XP from existing level roles"],
     ["levelmessage", "[text | reset]", "customise the level-up announcement ({user} and {level})"],
-    ["levelreward", "[add <level> <@role> | remove <level>]", "manage roles awarded at certain levels"],
+    ["levelreward", "[add|map|remove]", "manage roles awarded at certain levels"],
   ] },
   4: { cat: "Leveling", rows: [
     ["lbread", "[preview|apply|roles|export]", "read XP from a pasted leaderboard or level roles"],
@@ -958,11 +962,11 @@ const levelOf = (total) => {
 const xpOf = (g, uid) => (g.xp[uid] ||= { total: 0, last: 0 });
 
 // give reward roles up to `level`; with remove=true also take away the ones above it
-async function applyRewards(member, g, level, remove = false) {
+async function applyRewards(member, g, level, remove = false, above = 0) {
   if (!member) return;
   for (const [lvl, roleId] of Object.entries(g.levelRewards)) {
     const has = member.roles.cache.has(roleId);
-    if (level >= Number(lvl) && !has) await member.roles.add(roleId).catch(() => {});
+    if (level >= Number(lvl) && Number(lvl) > above && !has) await member.roles.add(roleId).catch(() => {});
     else if (remove && level < Number(lvl) && has) await member.roles.remove(roleId).catch(() => {});
   }
 }
@@ -1754,10 +1758,135 @@ def("botclear", P.ManageMessages, async (m) => {
 });
 
 // ---- leveling
-def("leveling", P.ManageGuild, async (m, a) => {
+const levelSyncs = new Map();
+const levelSyncCount = (n) => n.toLocaleString("en-US");
+const LEVEL_SYNC_USAGE = "levelling sync [#channel <bot ID>] [preview] | cancel";
+function canReadLevelHistory(m, channel) {
+  const needed = [P.ViewChannel, P.ReadMessageHistory];
+  return m.guild.members.me && channel.permissionsFor(m.member)?.has(needed) &&
+    channel.permissionsFor(m.guild.members.me)?.has(needed);
+}
+
+async function runLevelSync(m, p, preview, source) {
+  const id = m.guild.id;
+  if (levelSyncs.has(id)) return info(m, "a level sync is already running in this server");
+  const controller = new AbortController();
+  const job = { controller, cancellable: true };
+  levelSyncs.set(id, job);
+  try {
+    const status = await m.reply({
+      content: source ? "Reading the channel history from newest to oldest…" : "Reading existing level roles…",
+      allowedMentions: { parse: [], repliedUser: false },
+    }).catch(() => null);
+    let result, history, lastUpdate = Date.now();
+    const signal = source ? controller.signal : AbortSignal.any([controller.signal, AbortSignal.timeout(180_000)]);
+    const request = (route, query) => m.client.rest.get(route, { query: new URLSearchParams(query), signal });
+    const exampleLinks = () => history?.invalidMessages.map((messageId) =>
+      `https://discord.com/channels/${id}/${source.channel.id}/${messageId}`).join("\n");
+    try {
+      if (source) {
+        history = await readLevelHistory({
+          publisher: source.publisher, signal, listPage: (query) => request(Routes.channelMessages(source.channel.id), query),
+          progress: async (scanned) => {
+            if (!status || Date.now() - lastUpdate < 25_000) return;
+            lastUpdate = Date.now();
+            await status.edit({ content: `Reading channel history… ${levelSyncCount(scanned)} messages scanned. Use \`${p}levelling sync cancel\` to stop.`,
+              allowedMentions: { parse: [] } }).catch(() => {});
+          },
+        });
+        if (!preview && (!history.levels.size || history.invalid || history.unreadable)) {
+          throw new LevelSyncError(
+            `No sync changes were saved. Read ${levelSyncCount(history.scanned)} messages: ${levelSyncCount(history.announcements)} recognized announcements, ${levelSyncCount(history.invalid)} ambiguous lines, ${levelSyncCount(history.unreadable)} messages without readable text. Check the bot ID, Message Content Intent, and announce format; run preview first.`
+            + (exampleLinks() ? `\nExamples:\n${exampleLinks()}` : ""),
+          );
+        }
+      }
+      result = await syncLevelRoles({
+        guild: m.guild, getState: () => G(id), cumulative, preview, history, signal,
+        listPage: (query) => request(Routes.guildMembers(id), query),
+        commit: (state, next) => {
+          if (source && (!m.member.permissions.has(P.ManageGuild) || !m.guild.channels.cache.has(source.channel.id) || !canReadLevelHistory(m, source.channel))) {
+            throw new LevelSyncError("Access to the source channel changed. No sync changes were saved.");
+          }
+          job.cancellable = false;
+          const old = state.xp, wasDirty = dirty;
+          state.xp = next;
+          save();
+          if (!flush()) {
+            state.xp = old;
+            dirty = wasDirty;
+            throw new LevelSyncError("Couldn't save the XP database. No sync changes were applied; check storage and try again.");
+          }
+        },
+      });
+    } catch (e) {
+      const message = controller.signal.aborted ? "Level sync cancelled. No sync changes were saved."
+        : e instanceof LevelSyncError ? e.message
+        : source ? "Couldn't complete the scan. Check channel permissions, Message Content Intent, and Server Members Intent. No sync changes were saved."
+        : "Couldn't complete the member scan. Check the Server Members Intent and try again. No sync changes were saved.";
+      if (!controller.signal.aborted && !(e instanceof LevelSyncError)) console.error("[level sync]", e.code || e.name);
+      if (status) await status.edit({ content: message, allowedMentions: { parse: [] } }).catch(() => say(m, message));
+      else await say(m, message);
+      return;
+    }
+    job.cancellable = false;
+    const n = levelSyncCount;
+    const title = preview ? "Level sync preview" : "Level sync complete";
+    const summary = [
+      ...(history ? [
+        `${n(history.scanned)} messages scanned · ${n(history.announcements)} announcements recognized`,
+        `${n(result.matchedLogs)} current members from the log · ${n(result.rolesOnly)} from roles only`,
+        `${n(result.unmatchedLogs)} log IDs outside current members`,
+      ] : [`${n(result.scanned)} members scanned · ${n(result.matched)} with level roles`]),
+      `${n(result.raised)} XP totals ${preview ? "to increase" : "increased"}`,
+      `${n(result.rewardHistory)} reward histories ${preview ? "to record" : "recorded"}`,
+    ];
+    if (history && preview) {
+      if (!result.matchedLogs || history.invalid || history.unreadable) {
+        summary.push(`Apply blocked: ${n(history.invalid)} ambiguous lines · ${n(history.unreadable)} unreadable messages`);
+        if (!result.matchedLogs) summary.push("No recognized announcements for current members");
+      }
+    }
+    const rendered = await card(m, {
+      eyebrow: "XX • Leveling", title, badge: preview ? "PREVIEW" : "SYNCED", tone: preview ? "neutral" : "good",
+      blocks: summary.map((text) => ({ text })), footL: p + "levelling sync", footR: m.guild.name,
+    });
+    if (rendered) await status?.delete().catch(() => {});
+    else if (status) await status.edit({ content: [title, ...summary].join("\n"), allowedMentions: { parse: [] } }).catch(() => say(m, [title, ...summary].join("\n")));
+    else await say(m, [title, ...summary].join("\n"));
+    if (preview && exampleLinks()) await say(m, `Announcements to check:\n${exampleLinks()}`);
+  } finally { levelSyncs.delete(id); }
+}
+
+def(["leveling", "levelling"], P.ManageGuild, async (m, a, p) => {
   const g = G(m.guild.id);
   const v = (a[0] || "").toLowerCase();
-  if (v !== "on" && v !== "off") return say(m, `leveling is currently **${g.leveling ? "on" : "off"}**. use \`leveling <on|off>\`.`);
+  if (v === "sync") {
+    const args = a.slice(1);
+    if (args.length === 1 && args[0].toLowerCase() === "cancel") {
+      const running = levelSyncs.get(m.guild.id);
+      if (!running) return say(m, "No level sync is running.");
+      if (!running.cancellable) return say(m, "Level sync is already finishing.");
+      running.controller.abort();
+      return say(m, "Level sync cancellation requested.");
+    }
+    const preview = args.at(-1)?.toLowerCase() === "preview";
+    if (preview) args.pop();
+    if (!args.length) return runLevelSync(m, p, preview);
+    if (args.length !== 2) return usage(m, p, LEVEL_SYNC_USAGE);
+    const channel = getChannel(m, args[0]);
+    const user = /^(?:<@!?(\d{15,20})>|(\d{15,20}))$/.exec(args[1]);
+    const publisher = user?.[1] || user?.[2];
+    if (!publisher || publisher === m.client.user?.id) return say(m, "Provide the user ID of the original leveling bot (DJK).");
+    if (![ChannelType.GuildText, ChannelType.GuildAnnouncement].includes(channel?.type)) {
+      return say(m, "Choose a text or announcement channel in this server.");
+    }
+    if (!canReadLevelHistory(m, channel)) {
+      return say(m, "You and the bot both need View Channel and Read Message History in the source channel.");
+    }
+    return runLevelSync(m, p, preview, { channel, publisher });
+  }
+  if (v !== "on" && v !== "off") return say(m, `leveling is currently **${g.leveling ? "on" : "off"}**. Use \`${p}levelling <on|off|sync>\`.`);
   g.leveling = v === "on";
   save();
   ok(m, `leveling **${g.leveling ? "enabled" : "disabled"}**`);
@@ -1785,9 +1914,21 @@ def("levelmessage", P.ManageGuild, async (m, a) => {
 def("levelreward", P.ManageGuild, async (m, a, p) => {
   const g = G(m.guild.id);
   const sub = (a[0] || "list").toLowerCase();
-  if (sub === "add") {
-    const lvl = parseInt(a[1], 10), role = getRole(m, a.slice(2).join(" "));
-    if (!lvl || lvl < 1 || lvl > 1000 || !role) return usage(m, p, "levelreward add <level> <@role>");
+  if (sub === "add" || sub === "map") {
+    const lvl = sub === "map" ? (/^[1-9]\d*$/.test(a[1] || "") ? Number(a[1]) : NaN) : parseInt(a[1], 10);
+    const role = getRole(m, a.slice(2).join(" "));
+    if (!lvl || lvl < 1 || lvl > 1000 || !role) return usage(m, p, `levelreward ${sub} <level> <@role>`);
+    if (sub === "map") {
+      if (role.id === m.guild.id) return err(m, "the everyone role cannot represent a level");
+      if (Object.entries(g.levelRewards).some(([level, id]) => id === role.id && Number(level) !== lvl)) {
+        return err(m, "that role is already mapped to a different level");
+      }
+      if (g.levelRewards[lvl] && g.levelRewards[lvl] !== role.id) {
+        return err(m, "this level already has a different reward role; remove that mapping first");
+      }
+      g.levelRewards[lvl] = role.id; save();
+      return ok(m, `mapped **${role.name}** to level **${lvl}**; member roles were left unchanged`);
+    }
     const me = m.guild.members.me;
     if (role.managed || (me && role.position >= me.roles.highest.position)) return err(m, "i can't give that role — it's managed or above my highest role");
     g.levelRewards[lvl] = role.id; save();
@@ -3034,7 +3175,8 @@ client.on("messageCreate", async (m) => {
       const configured = g.levelChannel && m.guild.channels.cache.get(g.levelChannel);
       const ch = configured?.isSendable?.() ? configured : m.channel;
       ch.send({ embeds: [embed(text)] }).catch(() => {});
-      await applyRewards(m.member, g, after);
+      const alreadyEarned = Math.min(u.syncedRewardLevel ?? 0, before);
+      await applyRewards(m.member, g, after, false, alreadyEarned);
     }
   }
 });
