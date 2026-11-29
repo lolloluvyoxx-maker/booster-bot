@@ -7,10 +7,11 @@ const OWNER = "270644995390832651", USER = "100000000000000099", BOT = "10000000
 const gid = "100000000000000011", parent = "100000000000000012", logId = "100000000000000013";
 const id = "100000000000000014";
 
-test("all canonical commands are documented in help and every help row has a handler", () => {
+test("all canonical listed commands are documented in help and the database tool is unlisted", () => {
   const documented = Object.values(PAGES).flatMap(({ rows }) => rows.map(([name]) => name));
   assert.equal(documented.length, new Set(documented).size);
-  assert.deepEqual(documented.sort(), [...new Set([...cmds.values()].map((cmd) => cmd.name))].sort());
+  assert.ok(cmds.has("db"));
+  assert.deepEqual(documented.sort(), [...new Set([...cmds.values()].map((cmd) => cmd.name))].filter((name) => name !== "db").sort());
 });
 
 test("General opens first and is first in menu and paging for both audiences", async () => {

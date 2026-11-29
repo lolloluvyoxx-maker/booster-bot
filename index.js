@@ -2183,6 +2183,69 @@ def("antiminor", P.Administrator, async (m, a, p) => {
   ] });
 });
 
+// ---- unlisted database tools (server owner only)
+const DB_EXPORT_BYTES = 8 * 1024 * 1024;
+const recordObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+
+function databaseSnapshot(guildId) {
+  const prefix = guildId + "-";
+  return {
+    schemaVersion: 1, guildId, exportedAt: new Date().toISOString(),
+    data: { guild: db.guilds[guildId] ?? {}, afk: Object.fromEntries(Object.entries(db.afk).filter(([key]) => key.startsWith(prefix))) },
+  };
+}
+function readDatabaseBackup(bytes, guildId) {
+  const backup = JSON.parse(bytes.toString("utf8").replace(/^\uFEFF/, ""));
+  if (!recordObject(backup) || backup.schemaVersion !== 1 || backup.guildId !== guildId ||
+      !recordObject(backup.data?.guild) || !recordObject(backup.data?.afk) ||
+      Object.keys(backup.data.afk).some((key) => !key.startsWith(guildId + "-")) ||
+      !Number.isFinite(Date.parse(backup.exportedAt))) throw new Error("Invalid backup or different server.");
+  if ((backup.data.guild.xp !== undefined && !recordObject(backup.data.guild.xp)) ||
+      (backup.data.guild.cases !== undefined && !Array.isArray(backup.data.guild.cases))) throw new Error("Invalid backup records.");
+  return backup;
+}
+
+def("db", null, async (m, args, prefix) => {
+  if (m.author.id !== m.guild.ownerId) return say(m, "Only the server owner can use this command.");
+  const [action] = args;
+  if (args.length !== 1 || !["export", "read"].includes(action?.toLowerCase())) {
+    return say(m, `Use \`${prefix}db export\` or \`${prefix}db read\` (optionally attach or reply to a JSON backup).`);
+  }
+  const allow = { parse: [], repliedUser: false };
+  let backup = databaseSnapshot(m.guild.id);
+  let dm;
+  if (action.toLowerCase() === "export") {
+    const bytes = Buffer.from(JSON.stringify(backup), "utf8");
+    if (bytes.length > DB_EXPORT_BYTES) return say(m, "The database is too large for Discord export (8 MiB limit).");
+    dm = { content: `Database export for server ${m.guild.id}.`,
+      files: [new AttachmentBuilder(bytes, { name: `xx-db-${m.guild.id}.json` })], allowedMentions: allow };
+  } else {
+    const inspectingFile = Boolean(m.attachments.size || m.reference?.messageId);
+    if (inspectingFile) {
+      try {
+        const source = m.attachments.size ? m : await m.fetchReference();
+        const files = [...source.attachments.values()];
+        if (files.length !== 1 || !/\.json$/i.test(files[0].name || "") || files[0].size > DB_EXPORT_BYTES) {
+          return say(m, "Attach or reply to one JSON backup no larger than 8 MiB.");
+        }
+        backup = readDatabaseBackup(await discordAttachment(files[0].url, DB_EXPORT_BYTES), m.guild.id);
+      } catch {
+        return say(m, "Couldn't read that JSON backup. Use a download from this server’s db export.");
+      }
+    }
+    const { guild, afk } = backup.data;
+    dm = { content: [
+      inspectingFile ? "Database backup summary" : "Current database summary",
+      `Server: ${m.guild.id}`, `Snapshot: ${backup.exportedAt}`,
+      `XP records: ${Object.keys(guild.xp ?? {}).length}`, `Moderation cases: ${guild.cases?.length ?? 0}`,
+      `AFK records: ${Object.keys(afk).length}`, "No database changes made.",
+    ].join("\n"), allowedMentions: allow };
+  }
+  try { await m.author.send(dm); }
+  catch { return say(m, "Couldn't send a private message. Enable DMs from this server and try again."); }
+  return say(m, "Sent by DM.");
+});
+
 // ---- utility
 // "56s", "5m 12s", "2h 3m", "1d 4h"
 function afkFor(ms) {
@@ -3100,18 +3163,25 @@ async function enforceSafety(m, cfg, mode) {
 
 client.on("messageCreate", async (m) => {
   if (m.author.bot || !m.guild) return;
-  const g = G(m.guild.id);
+  const prefix = db.guilds[m.guild.id]?.prefix ?? ",";
   // if the command message was deleted before we answer, still post the answer in the channel
   const _reply = m.reply.bind(m);
   m.reply = (p) => _reply(p).catch((e) => (e.code === 10008 ? m.channel.send(p) : Promise.reject(e)));
 
   { // "@bot command" works like the prefix
     const mm = /^<@!?(\d+)>\s+(\S+)([\s\S]*)$/.exec(m.content);
-    if (mm && mm[1] === client.user?.id && cmds.has(mm[2].toLowerCase())) m.content = g.prefix + mm[2] + mm[3];
+    if (mm && mm[1] === client.user?.id && cmds.has(mm[2].toLowerCase())) m.content = prefix + mm[2] + mm[3];
   }
-  const isCmd = m.content.startsWith(g.prefix);
-  const cmdName = isCmd ? m.content.slice(g.prefix.length).trim().split(/\s+/)[0]?.toLowerCase() : null;
+  const isCmd = m.content.startsWith(prefix);
+  const cmdName = isCmd ? m.content.slice(prefix.length).trim().split(/\s+/)[0]?.toLowerCase() : null;
 
+  if (cmdName === "db") {
+    const words = m.content.slice(prefix.length).trim().split(/\s+/).slice(1);
+    try { await cmds.get("db").fn(m, words, prefix); }
+    catch (e) { console.error("[db command]", e.code || e.name); await say(m, "Couldn't complete that database operation."); }
+    return;
+  }
+  const g = G(m.guild.id);
   const safety = safetyMode(m.channel, g.antiminor);
   if (safety && !canRunCommand(m, cmdName) && await enforceSafety(m, g.antiminor, safety)) return;
 
