@@ -110,7 +110,7 @@ function paintBorder(ctx, x, y, w, h, r = 100) {
 }
 
 // [name, args, description]  (names are stored without the prefix)
-const PAGE_COUNT = 15;
+const GENERAL_PAGE = 2;
 const PAGES = {
   1: { cat: "Booster", rows: [
     ["booster", "[status|enable|disable|role|dm|boostmsg|unboostmsg|perks|access|log|exempt|sync|sweep]", "booster perks: role + cross-server access (admin only)"],
@@ -190,16 +190,19 @@ const PAGES = {
   10: { cat: "Music", rows: musicPages[1] },
   11: { cat: "Music", rows: musicPages[2] },
 };
-const VALID_PAGES = Object.keys(PAGES).map(Number).sort((a, b) => a - b);
-const CATS = [...new Set(Object.values(PAGES).map((p) => p.cat))];
-const firstPageOf = (cat) => Number(Object.keys(PAGES).find((k) => PAGES[k].cat === cat));
+// Preserve old component page IDs; only their display order changes.
+const VALID_PAGES = [GENERAL_PAGE, ...Object.keys(PAGES).map(Number).filter((page) => page !== GENERAL_PAGE).sort((a, b) => a - b)];
+const firstPageOf = (cat) => VALID_PAGES.find((page) => PAGES[page].cat === cat);
 // Booster + Safety are invisible (help pages, menu, help <command>) and their commands are ignored for everybody except this user id
 const SECRET_OWNER = "270644995390832651";
 const HIDDEN_CATS = new Set(["Booster", "Safety"]);
 const HIDDEN_CMDS = new Set(["booster", "antiminor", "study"]);
 const pagesFor = (uid) => VALID_PAGES.filter((pg) => uid === SECRET_OWNER || !HIDDEN_CATS.has(PAGES[pg].cat));
-const catsFor = (uid) => CATS.filter((c) => uid === SECRET_OWNER || !HIDDEN_CATS.has(c));
-const pageLabel = (page, uid) => uid === SECRET_OWNER ? [page, PAGE_COUNT] : [Math.max(pagesFor(uid).indexOf(page), 0) + 1, pagesFor(uid).length];
+const catsFor = (uid) => [...new Set(pagesFor(uid).map((page) => PAGES[page].cat))];
+const pageLabel = (page, uid) => {
+  const pages = pagesFor(uid);
+  return [pages.indexOf(page) + 1, pages.length];
+};
 
 function fit(ctx, text, max) {
   if (ctx.measureText(text).width <= max) return text;
@@ -775,7 +778,7 @@ async function lbPayload(guild, client, page, ownerId, all = null) {
 
 function helpMessage(page, ownerId, prefix) {
   const vis = pagesFor(ownerId);
-  if (!vis.includes(page)) page = vis.includes(2) ? 2 : vis[0];
+  if (!vis.includes(page)) page = GENERAL_PAGE;
   const file = new AttachmentBuilder(renderHelp(page, prefix, ownerId), { name: `help-${page}.png` });
   const cat = PAGES[page]?.cat;
   const menu = new StringSelectMenuBuilder()
@@ -980,8 +983,6 @@ async function rankingOf(guild) {
 
 // anti-minor
 const SMALLCAPS = { "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e", "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j", "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o", "ᴘ": "p", "ʀ": "r", "ꜱ": "s", "ᴛ": "t", "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z" };
-// minors write their age backwards to evade: 31 41 51 61 71 = 13 14 15 16 17
-const RVS = { 31: 13, 41: 14, 51: 15, 61: 16, 71: 17 };
 
 function minorNorm(text) {
   return String(text).normalize("NFKC").replace(/(\d)[\uFE0E\uFE0F]?\u20E3/g, "$1").replace(/[\uFE0E\uFE0F]/g, "")
@@ -992,41 +993,12 @@ function minorNorm(text) {
     .replace(/<a?:\w+:\d+>|<[@#][!&]?\d+>/g, " ").replace(/https?:\/\/\S+/g, " ").replace(/\s+/g, " ").toLowerCase();
 }
 
-// two-digit ages written like an intro: "51m" "im 62" "48 yo" "52 bottom" ... returns [n, n, ...]
-// careful with measurements: "60m away" "50m deep" "70f outside" "60 kg" "51 cm" "51m2" "ran 60m" are NOT ages
-function introAgeScan(t) {
-  const NOT_SELF = /\b(?:my|his|her|their|our|your|ur|he|she|they|he's|she's|hes|shes|friend|sister|brother|bro|sis|son|daughter|kid|cousin|girlfriend|boyfriend|gf|bf|is|was|are|were|its|it's|level|lvl|rank|size|room|page|chapter|season|episode|part|number|no|version|than|over|under|for|at|about|around|since|until|till|after|before|next|every|each|per)\b[^.!?\n]{0,25}$/;
-  const PRE_MEAS = /\b(?:swim|swam|swimming|run|ran|running|jog|jogged|walk|walked|walking|drive|driving|distance|dist|height|length|width|depth|within|range|radius|diameter|lap|laps|sprint|dash|pool|track|temp|temperature|degrees?|outside|weather|weigh|weighs|weight|price|cost|budget|approx|approximately)\b[^.!?\n]{0,25}$/;
-  const AFTER_MEAS = /^(?:[²³\d]|\/s)|^\s*(?:away|long|tall|high|deep|wide|apart|from|per|radius|diameter|below|above|underwater|x\b)/;
-  const TEMP = /\b(?:temp|temperature|degrees?|outside|weather|celsius|fahrenheit)\b|°/;
-  const BAD_UNIT = /^\s*(?:cm|kg|lbs?|pounds?|inch(?:es)?|ft|feet|mins?|minutes?|hours?|hrs?|days?|weeks?|months?|years?(?!\s*old)|yrs?(?!\s*old)|gb|tb|mb|kb|fps|hz|mph|kmh|km|mm|meters?|metres?|%|am\b|pm\b|st\b|nd\b|rd\b|th\b|k\b|x\b|\$|€|:\d)/;
-  const UNIT = "(?!\\s*(?:cm|kg|lbs?|inch|inches|in\\b|ft|feet|mins?|hours?|hrs?|days?|weeks?|months?|gb|tb|mb|fps|hz|mph|km|mm|%|\\$|€|\"|'|:\\d|st\\b|nd\\b|rd\\b|th\\b|k\\b|x\\b))";
-  const okp = (i) => !/[.:,\/$€£#\d]/.test(t[i - 1] || "");
-  const bad = (i) => NOT_SELF.test(t.slice(0, i)) || PRE_MEAS.test(t.slice(Math.max(0, i - 30), i));
-  const out = [];
-  let r;
-  const S = /\b(?:i'?m|im|i am|iam|aged?|age is|age:|just turned|turning)\s*:?\s*(\d{2})\b/g;
-  while ((r = S.exec(t))) if (!BAD_UNIT.test(t.slice(S.lastIndex)) && !PRE_MEAS.test(t.slice(Math.max(0, r.index - 30), r.index))) out.push(+r[1]);
-  const Y = /\b(\d{2})\s*(?:yo|y\/o|y\.o\.?|yrs? old|years? old)\b/g;
-  while ((r = Y.exec(t))) if (okp(r.index) && !bad(r.index)) out.push(+r[1]);
-  const G = /\b(\d{2})\s*[\/|,.\-]?\s*(?:m|f|male|female|boy|girl|guy|nb|trans)\b(?![a-z'])/g;
-  while ((r = G.exec(t))) {
-    const isF = /(?:^|[^a-z])f$/.test(r[0]);
-    if (okp(r.index) && !bad(r.index) && !AFTER_MEAS.test(t.slice(G.lastIndex)) && !(isF && TEMP.test(t))) out.push(+r[1]);
-  }
-  const LD = new RegExp("^\\W{0,8}(?:(?:dms?|dm's)\\s+open\\s+)?(\\d{2})(?!\\d)" + UNIT + "\\s*(?:[mf]\\b|male|female|boy|guy|bttm|btm|bottom|top|vers|verse|femboy|twink|dms?\\b|hmu|lf\\b|looking|lookin|horny|here|[|,.!~\\-:]|$)").exec(t);
-  if (LD && !AFTER_MEAS.test(t.slice(LD.index + LD[0].length)) && !(/(?:^|[^a-z])f$/.test(LD[0]) && TEMP.test(t))) out.push(+LD[1]);
-  return out.filter((n) => n >= 31 && n <= 99);
-}
-
 function minorCheck(text, dbg) {
-  const t = minorNorm(text);
-  // "underage" counts only when it's about the speaker: not "no underage pls" / "don't be underage" / "ur underage" (said to someone else)
-  const uaHit = [...t.matchAll(/\bunder\s?age\b/g)].some((x) => !/(?:\b(?:no|not|nor|dont|don't|do not|never|without|ban|must not be|please no|pls no)\b|\b(?:you|u|ur|youre|you're|your)\b)[^.!?\n]{0,20}$/.test(t.slice(0, x.index)));
-  if (uaHit || /\b(?:i'?m|im|i am|iam)\s+(?:a\s+)?minor\b(?!\s+(?:in|at|key|league|issue|detail|problem|change|bug)\b)|^\W{0,4}minor\W{0,4}$|\bstill (?:in )?(?:high ?school|hs|middle school|school)\b/.test(t)) { if (dbg) dbg.kind = "keyword"; return "minor keyword"; }
-  // evasion markers: each one flags the message on its own (Ⓜ️ / a lone 🇲 / 🔁 🔂 🔃 🔄 / the word "reversed" / small-caps ᴄʜᴀɴɴᴇʟ)
-  const rawT = String(text);
-  if (/[\u24C2\u{1F501}-\u{1F504}]|\u{1F1F2}|ᴄʜᴀɴɴᴇʟ/u.test(rawT) || /\breversed\b/.test(t)) { if (dbg) dbg.kind = "coded"; return "evasion marker"; }
+  text = String(text).replace(/```[\s\S]*?(?:```|$)/g, " ").replace(/^\s*>.*$/gm, " ");
+  const t = minorNorm(text).replace(/[’‘]/g, "'");
+  // Treat an age claim as evidence; ordinary keywords or symbols alone are not.
+  const claim = /\b(?:i'?m|im|i am|iam)\s+(?:still\s+)?(?:an?\s+)?(?:under\s?age|minor)\b(?!\s+(?:in|at|enough|key|league|issue|detail|problem|change|bug|chord|degree|role|character|part)\b)/;
+  if (claim.test(t)) { if (dbg) dbg.kind = "keyword"; return "minor keyword"; }
   const nowY = new Date().getFullYear();
   // words right before a number that mean the age is NOT about the speaker
   const NOT_SELF = /\b(?:my|his|her|their|our|your|ur|he|she|they|he's|she's|hes|shes|friend|sister|brother|bro|sis|son|daughter|kid|cousin|girlfriend|boyfriend|gf|bf|is|was|are|were|its|it's|level|lvl|rank|size|room|page|chapter|season|episode|part|number|no|version|than|over|under|for|at|about|around|since|until|till|after|before|next|every|each|per)\b[^.!?\n]{0,25}$/;
@@ -1036,18 +1008,25 @@ function minorCheck(text, dbg) {
   const ok = (idx) => !/[.:,\/$€£#\d]/.test(t[idx - 1] || "");
   const notSelf = (idx) => NOT_SELF.test(t.slice(0, idx));
   let r;
-  const A = /\b(?:i'?m|im|i am|iam|aged?|age is|age:|just turned|turning)\s*:?\s*(\d{1,2})\b/g;
-  while ((r = A.exec(t))) if (!BAD_UNIT.test(t.slice(A.lastIndex))) add(r[1], "self");
+  const A = /\b(?:i'?m|im|i am|iam|my age is|aged?|age is|age:|i just turned|just turned|turning)\s*:?\s*(\d{1,2})\b(?![.,]\d)/g;
+  while ((r = A.exec(t))) {
+    const own = /^(?:i'?m|i am|iam|my age|i just)/.test(r[0]);
+    const suffix = t.slice(A.lastIndex);
+    if ((own || !notSelf(r.index)) && !BAD_UNIT.test(suffix) && !/^\s+(?:degrees?|points?|places?|goals?|screens?|steps?)\b/.test(suffix)) add(r[1], "self");
+  }
   const B = /\b(\d{1,2})\s*(?:yo|y\/o|y\.o\.?|yrs? old|years? old)\b/g;
   while ((r = B.exec(t))) if (ok(r.index) && !notSelf(r.index)) add(r[1], "intro");
   const C = /\b(\d{1,2})\s*[\/|,.\-]?\s*(?:m|f|male|female|boy|girl|guy|nb|trans)\b(?![a-z'])/g;
   while ((r = C.exec(t))) if (ok(r.index) && !notSelf(r.index) && !/^\s*(?:away|long|tall|high|deep|wide|apart|from|per|\/s)/.test(t.slice(C.lastIndex))) add(r[1], "intro");
-  const E = /\b(?:born|bday|b-day|birth ?year)\b\D{0,12}\b((?:19|20)\d\d)\b/g;
-  while ((r = E.exec(t))) add(nowY - +r[1], "self");
+  const E = /(?:^\s*|\bi (?:was )?)born(?: in)?\s+((?:19|20)\d\d)\b/g;
+  while ((r = E.exec(t))) {
+    const upperAge = nowY - +r[1];
+    if (upperAge <= 17) add(upperAge, "self");
+  }
   // (learned from ,study on ~300 mod decisions) -- profile-style intros that never say "im"/"yo":
   const UNIT = "(?!\\s*(?:cm|kg|lbs?|inch|inches|in\\b|ft|feet|mins?|hours?|hrs?|days?|weeks?|months?|gb|tb|mb|fps|hz|mph|km|mm|%|\\$|€|\"|'|:\\d|st\\b|nd\\b|rd\\b|th\\b|k\\b|x\\b))";
   // "16 mp open" / "13 bottom looking for top" / "17" / "14 dms open": the age is the first thing in the message
-  const L = new RegExp("^\\W{0,8}(?:(?:dms?|dm's)\\s+open\\s+)?(?:m\\s?)?(1[0-7])(?!\\d)" + UNIT + "\\s*(?:[mf]\\b|male|female|boy|guy|bttm|btm|bottom|top|vers|verse|femboy|twink|dms?\\b|mp\\b|pm\\b|hmu|lf\\b|looking|lookin|horny|here|black|big|chubby|[|,.!~\\-:]|$)").exec(t);
+  const L = new RegExp("^\\W{0,8}(?:(?:dms?|dm's)\\s+open\\s+)?(?:m\\s?)?(1[0-7])(?!\\d|[.,:/-]\\s*\\d)" + UNIT + "\\s*(?:[mf]\\b|male|female|boy|guy|bttm|btm|bottom|top|vers|verse|femboy|twink|dms?\\b|mp\\b|pm\\b|hmu|lf\\b|looking|lookin|horny|here|black|big|chubby|[|,.!~\\-:]|$)").exec(t);
   if (L) add(L[1], "lead");
   // "18-4 m" = 18 minus 4 = 14 (subtraction trick): only when it ends like an intro (m/f/male...) and the result is 10-17
   const MATH = /(?<![\d.:\/$€£#-])(1[89]|[2-4]\d)\s*[-−–]\s*([1-9])(?!\d)\s*(?:[mf]\b|male|female|boy|guy)/g;
@@ -1056,19 +1035,19 @@ function minorCheck(text, dbg) {
   const YG = /(?<![\d.])([5-9])\s*(?:yo|y\/o|y\.o\.?|yrs? old|years? old)\b/g;
   while ((r = YG.exec(t))) if (!notSelf(r.index)) add(r[1], "young");
   // "m17" / "M 16" (gender letter BEFORE the age; only m: "f13" is a game)
-  const M2 = new RegExp("(?<![a-z0-9])m\\s?(1[0-7])(?!\\d)" + UNIT, "g");
+  const M2 = new RegExp("(?<![a-z0-9'])m\\s?(1[0-7])(?!\\d)" + UNIT, "g");
   while ((r = M2.exec(t))) if (!notSelf(r.index)) add(r[1], "intro");
   // "71🔄" / "61 reversed" / "41 flipped": age written backwards, only when a reverse/flip marker sits next to it
-  const RV = /(?<!\d)([1-9]\d)(?!\d)/g;
+  const RV = /(?<![\d.:\/$€£#])([1-9]\d)(?![\d.])(?:[ \t]*(?:[mf]\b[ \t]*)?)(?=reverse(?:d)?\b|flipped\b|backwards?\b|🔁|🔂|🔄|🔃)/g;
   while ((r = RV.exec(t))) {
-    const back = +r[1].split("").reverse().join("");
-    if (back >= 10 && back <= 17 && /revers(?:e|ed|ing)|flip(?:ped)?|backwards?|inverted|rewind|mirror(?:ed)?|upside|🔁|🔂|🔄|🔃|⏪|↔|↩|🙃/.test(t.slice(Math.max(0, r.index - 18), r.index + 20))) add(back, "reversed");
+    const back = Number(r[1][1] + r[1][0]);
+    if (back >= 10 && back <= 17 && !notSelf(r.index)) add(back, "reversed");
   }
   // ---- coded / obfuscated age formats (curated from mod logs: 1 3M, b-13, !7, 10+3, 3teen, si❌teen, 🇲1️⃣3️⃣, -18 ...) ----
   const NOCPU = !/\b(?:intel|cpu|ryzen|core|gen|processor|laptop|ram|gpu|pc|iphone|ipad|nvidia|amd)\b/.test(t);   // "i5/i7" chips
   const ONE = "[i!|l1]";                                            // the "1" of 13-17 written as 1 / i / ! / | / l
   const OBF1 = "(?:[i!|l]\\s?-?\\s?|1(?:\\s-?\\s?|-\\s?))";           // obfuscated "1": i3  !7  1 3  1-3  (a plain "13" is handled elsewhere)
-  const GATE = "(?=\\s*(?:[mf]\\b|male|female|boy|girl|guy|bttm|btm|bottom|top|vers|verse|femboy|twink|dms?\\b|md\\b|bi\\b|lf\\b|looking|lookin|open|hmu|horny|here|and\\b|&|\\+|[|,.!~\\-:)\\]\\/]|$))";
+  const GATE = "(?![.,:/]\\s*\\d)(?=\\s*(?:[mf]\\b|male|female|boy|girl|guy|bttm|btm|bottom|top|vers|verse|femboy|twink|dms?\\b|md\\b|bi\\b|lf\\b|looking|lookin|open|hmu|horny|here|and\\b|&|\\+|[|,.!~\\-:)\\]\\/]|$))";
   const NEG = /(?:\b(?:no|not|nor|dont|don't|do not|never|without|ban|if|anyone|anybody|everyone|people|ppl|users?|kids?|those|who|you|u|ur|youre|you're|your)\b)[^.!?\n]{0,25}$/;
   const AWAY = /^\s*(?:away|long|tall|high|deep|wide|apart|from|per)/;
   // raw emoji "🇲7️⃣" / "Ⓜ️5": the leading 1 is dropped
@@ -1081,7 +1060,7 @@ function minorCheck(text, dbg) {
   const OB = new RegExp("(?<![\\d.:\\/$€£#a-z])" + OBF1 + "([3-7])\\s?-?\\s?(?:m|b|f|dm|md|top|bottom|btm|bttm)(?![a-z0-9'])" + UNIT, "g");
   while ((r = OB.exec(t))) if (NOCPU && !notSelf(r.index) && !AWAY.test(t.slice(OB.lastIndex))) add(10 + +r[1], "coded");
   // role/gender letter BEFORE the age: "b-13" "bottom14" "dm15" "top17" "md16" "b1-5" "m-16" "m1-4" "M1 3" "MI 3"
-  const PF = new RegExp("(?<![a-z0-9])(?:(?:b|bottom|btm|bttm|top|dm|md)-?|m\\s?-?\\s?)(?:(1[3-7])|" + OBF1 + "([3-7]))(?!\\d)" + UNIT, "g");
+  const PF = new RegExp("(?<![a-z0-9'])(?:(?:b|bottom|btm|bttm|top|dm|md)-?|m\\s?-?\\s?)(?:(1[3-7])|" + OBF1 + "([3-7]))(?!\\d)" + UNIT, "g");
   while ((r = PF.exec(t))) if (NOCPU && !notSelf(r.index)) add(r[1] ? +r[1] : 10 + +r[2], "coded");
   // role letter AFTER the age: "13b" "14bottom" "15dm" "16md" "17top" "13-b"  (spaced "15 top" only when it ends like an intro)
   const RL = "(?:b|bottom|btm|bttm|top|dm|dms|md|vers)";
@@ -1116,15 +1095,11 @@ function minorCheck(text, dbg) {
     const lead = /^\W*$/.test(pre) && /^\s*(?:$|[|,.!~\-:]|(?:m|f|male|female|boy|guy)\b)/.test(rest);
     if (self || yo || lead) add(WDN[r[1].slice(0, 2)], "coded");
   }
-  // reversed-age evasion: 31 41 51 61 71 written like an intro ("51m", "im 71", "41 yo", "m61", "71 bottom") = 13..17
-  for (const n of introAgeScan(t)) if (RVS[n]) add(RVS[n], "reversed");
-  const MR = new RegExp("(?<![a-z0-9])m\\s?(31|41|51|61|71)(?!\\d)" + UNIT, "g");
-  while ((r = MR.exec(t))) if (!notSelf(r.index)) add(RVS[r[1]], "reversed");
   const minors = ages.filter((x) => x.n <= 17);
   if (!minors.length) return null;
   const adultSelf = ages.some((x) => x.n >= 18 && x.kind === "self") || /\b(?:1[89]|[2-9]\d)\s*\+/.test(t);
   // "im 15 jk im 25" -> clean, but "15 m (looks 25)" -> still flagged
-  if (adultSelf && minors.every((x) => x.kind === "self")) return null;
+  if (adultSelf && /\b(?:jk|just kidding|typo|correction|i meant)\b/.test(t) && minors.every((x) => x.kind === "self")) return null;
   if (dbg) dbg.kind = minors[0].kind;
   return `age ${minors[0].n}`;
 }
@@ -1151,9 +1126,9 @@ function commandCard(m, p, cat, row) {
 // ---- help
 def("help", null, async (m, a, p) => {
   const q = (a[0] || "").toLowerCase().replace(p, "");
-  const n = parseInt(q, 10);
   const vis = pagesFor(m.author.id);
-  if (q && !vis.includes(n)) {
+  const numbered = /^\d+$/.test(q) ? vis[Number(q) - 1] : undefined;
+  if (q && numbered == null) {
     const cat = catsFor(m.author.id).find((c) => c.toLowerCase() === q);
     if (cat) return m.reply({ ...helpMessage(firstPageOf(cat), m.author.id, p), allowedMentions: { repliedUser: false } });
     const canon = cmds.get(q)?.name || q;
@@ -1163,7 +1138,7 @@ def("help", null, async (m, a, p) => {
       if (row) return commandCard(m, p, pg.cat, row);
     }
   }
-  const page = vis.includes(n) ? n : 2;   // ,help always opens on General
+  const page = numbered ?? GENERAL_PAGE;
   await m.reply({ ...helpMessage(page, m.author.id, p), allowedMentions: { repliedUser: false } });
 });
 
@@ -1229,6 +1204,7 @@ def("untimeout", P.ModerateMembers, async (m, a, p) => {
   if (!mem.isCommunicationDisabled()) return err(m, `**${mem.user.username}** isn't timed out`);
   const reason = reasonOf(m, a, 1);
   if (!reason) return err(m, "a reason is required");
+  const blocked = canAct(m, mem); if (blocked) return err(m, blocked);
   const done = await mem.timeout(null, reason).catch(() => null);
   if (!done) return err(m, "failed to remove the timeout — check my role hierarchy");
   const uid = await record(m, "untimeout", mem.user, reason);
@@ -1715,22 +1691,26 @@ const textChannels = (m) => m.guild.channels.cache.filter((c) => c.type === Chan
 
 def("lock", P.ManageChannels, async (m, a) => {
   const target = getChannel(m, a[0]), ch = target || m.channel;
+  if (!target && (/^#|^<#/.test(a[0] || "") || /^\d{15,25}$/.test(a[0] || ""))) return err(m, "couldn't find that channel");
   const reason = a.slice(target ? 1 : 0).join(" ") || "no reason provided";
   if (!(await chanEdit(ch, everyone(m), { SendMessages: false }, reason))) return err(m, `i can't edit ${ch} — check my permissions`);
   ok(m, `locked ${ch} | ${reason}`);
 });
 def("unlock", P.ManageChannels, async (m, a) => {
-  const ch = getChannel(m, a[0]) || m.channel;
+  const ch = a[0] ? getChannel(m, a[0]) : m.channel;
+  if (!ch) return err(m, "couldn't find that channel");
   if (!(await chanEdit(ch, everyone(m), { SendMessages: null }))) return err(m, `i can't edit ${ch} — check my permissions`);
   ok(m, `unlocked ${ch}`);
 });
 def("hide", P.ManageChannels, async (m, a) => {
-  const ch = getChannel(m, a[0]) || m.channel;
+  const ch = a[0] ? getChannel(m, a[0]) : m.channel;
+  if (!ch) return err(m, "couldn't find that channel");
   if (!(await chanEdit(ch, everyone(m), { ViewChannel: false }))) return err(m, `i can't edit ${ch} — check my permissions`);
   ok(m, `hidden ${ch}`);
 });
 def("unhide", P.ManageChannels, async (m, a) => {
-  const ch = getChannel(m, a[0]) || m.channel;
+  const ch = a[0] ? getChannel(m, a[0]) : m.channel;
+  if (!ch) return err(m, "couldn't find that channel");
   if (!(await chanEdit(ch, everyone(m), { ViewChannel: null }))) return err(m, `i can't edit ${ch} — check my permissions`);
   ok(m, `unhidden ${ch}`);
 });
@@ -1753,7 +1733,8 @@ def("botclear", P.ManageMessages, async (m) => {
   const msgs = await m.channel.messages.fetch({ limit: 100 });
   const bots = msgs.filter((x) => x.author.bot);
   const del = await m.channel.bulkDelete(bots, true).catch(() => null);
-  const r = await ok(m, `deleted **${del?.size ?? 0}** bot messages`, "send");
+  if (!del) return err(m, "couldn't delete bot messages; check my Manage Messages permission");
+  const r = await ok(m, `deleted **${del.size}** bot messages`, "send");
   setTimeout(() => r?.delete().catch(() => {}), 3000);
 });
 
@@ -3010,8 +2991,9 @@ def("prefix", null, async (m, a, p) => {
 });
 def("stickymessage", P.ManageMessages, async (m, a, p) => {
   const g = G(m.guild.id);
-  const ch = getChannel(m, a[0]) || m.channel;
-  const rest = (getChannel(m, a[0]) ? a.slice(1) : a).join(" ");
+  const selected = getChannel(m, a[0]), ch = selected || m.channel;
+  if (!selected && (/^#|^<#/.test(a[0] || "") || /^\d{15,25}$/.test(a[0] || ""))) return err(m, "couldn't find that channel");
+  const rest = (selected ? a.slice(1) : a).join(" ");
   if (!rest) return usage(m, p, "stickymessage [#channel] <text|off>");
   const previous = g.sticky[ch.id];
   if (rest.toLowerCase() === "off") {
@@ -3043,7 +3025,7 @@ client.once(Events.ClientReady, () => {
   for (const [gid, gd] of Object.entries(db.guilds)) if (gd.booster?.enabled) client.guilds.cache.get(gid)?.members.fetch().catch(() => {});
 });
 
-async function logMinor(m, am, why, kind) {
+async function logMinor(m, am, why, kind, removal) {
   const log = am.logChannel && m.guild.channels.cache.get(am.logChannel);
   if (!log) return;
   const age = /^age (\d+)$/.exec(why);
@@ -3053,28 +3035,67 @@ async function logMinor(m, am, why, kind) {
     new ButtonBuilder().setCustomId(`am:ban:${m.author.id}`).setLabel("ban").setStyle(ButtonStyle.Danger),
     new ButtonBuilder().setCustomId(`am:ignore:${m.author.id}`).setLabel("ignore").setStyle(ButtonStyle.Secondary),
   );
-  const base = { content: am.modRole ? `<@&${am.modRole}>` : undefined, allowedMentions: { roles: am.modRole ? [am.modRole] : [] }, components: [row] };
+  const base = {
+    content: [am.modRole ? `<@&${am.modRole}>` : "", removal].filter(Boolean).join("\n"),
+    allowedMentions: { parse: [], roles: am.modRole ? [am.modRole] : [] }, components: [row],
+  };
   let buf = null;
   try {
     buf = await renderCard({
       eyebrow: "Anti-minor • Detection", title: m.author.username, subtitle: `ID ${m.author.id}`,
-      iconUrl: m.author.displayAvatarURL({ extension: "png", size: 256 }),
+      iconUrl: m.author.displayAvatarURL?.({ extension: "png", size: 256 }),
       badge: high ? "HIGH" : "MEDIUM", tone: high ? "bad" : "neutral",
       blocks: [{ label: "Flagged message", quote: m.content.slice(0, 300) }, { label: "Reason", value: reason, color: C.pink }],
       footL: `#${m.channel.name}`, footR: m.guild.name,
     });
   } catch (e) { console.error("[antiminor card]", e.message); }
   const payload = buf ? { ...base, files: [new AttachmentBuilder(buf, { name: "minor.png" })] } : {
-    ...base, embeds: [{ color: PINK, title: "🚨 minor detected", author: { name: m.author.username, icon_url: m.author.displayAvatarURL() },
+    ...base, embeds: [{ color: PINK, title: "🚨 minor detected", author: { name: m.author.username, icon_url: m.author.displayAvatarURL?.() },
       description: `\`\`\`${m.content.slice(0, 800).replace(/`/g, "'")}\`\`\``,
       fields: [{ name: "reason", value: why, inline: true }, { name: "user", value: `\`${m.author.id}\``, inline: true }, { name: "channel", value: `${m.channel}`, inline: true }] }],
   };
   try { await log.send(payload); }
   catch (e) {
     if (![50013, 40005].includes(e.code)) return console.error("[antiminor log]", e.code || e.name);
-    await log.send({ ...base, content: [base.content, `Detection: <@${m.author.id}> · ${reason} in ${m.channel}`].filter(Boolean).join("\n") })
+    await log.send({ ...base, content: [base.content, `Detection: <@${m.author.id}> · ${reason} in <#${m.channel.id}>\n\`\`\`${m.content.slice(0, 300).replace(/`/g, "'")}\`\`\``].filter(Boolean).join("\n") })
       .catch((error) => console.error("[antiminor log]", error.code || error.name));
   }
+}
+
+function safetyMode(channel, cfg) {
+  if (!cfg.enabled || !channel) return null;
+  const ids = [channel.id, ...(channel.isThread?.() ? [channel.parentId] : [])];
+  if (ids.some((id) => cfg.mediaChannels.includes(id))) return "media";
+  return ids.some((id) => cfg.channels.includes(id)) ? "watch" : null;
+}
+
+function canRunCommand(m, name) {
+  const command = cmds.get(name);
+  return command && (!HIDDEN_CMDS.has(command.name) || m.author?.id === SECRET_OWNER) &&
+    (!command.perm || m.member?.permissions.has(command.perm));
+}
+
+const safetyRemovals = new Set();
+async function enforceSafety(m, cfg, mode) {
+  const detail = {};
+  const why = m.content && minorCheck(m.content, detail);
+  // Media-only channels retain their existing link, sticker, and moderator exceptions.
+  if (!why && (mode !== "media" || m.attachments?.size || m.stickers?.size ||
+      /https?:\/\//i.test(m.content) || m.member?.permissions.has(P.ManageMessages))) return false;
+  if (m.id && safetyRemovals.has(m.id)) return true;
+  if (m.id) safetyRemovals.add(m.id);
+  try {
+    let removal = "";
+    try { await m.delete(); }
+    catch (e) {
+      if (e.code !== 10008) {
+        removal = `⚠️ Couldn't remove the message in <#${m.channel.id}>. Check my Manage Messages permission.`;
+        console.error("[antiminor delete]", e.code || e.name);
+      }
+    }
+    if (why) await logMinor(m, cfg, why, detail.kind, removal);
+    return true;
+  } finally { if (m.id) safetyRemovals.delete(m.id); }
 }
 
 client.on("messageCreate", async (m) => {
@@ -3086,10 +3107,13 @@ client.on("messageCreate", async (m) => {
 
   { // "@bot command" works like the prefix
     const mm = /^<@!?(\d+)>\s+(\S+)([\s\S]*)$/.exec(m.content);
-    if (mm && mm[1] === client.user.id && cmds.has(mm[2].toLowerCase())) m.content = g.prefix + mm[2] + mm[3];
+    if (mm && mm[1] === client.user?.id && cmds.has(mm[2].toLowerCase())) m.content = g.prefix + mm[2] + mm[3];
   }
   const isCmd = m.content.startsWith(g.prefix);
   const cmdName = isCmd ? m.content.slice(g.prefix.length).trim().split(/\s+/)[0]?.toLowerCase() : null;
+
+  const safety = safetyMode(m.channel, g.antiminor);
+  if (safety && !canRunCommand(m, cmdName) && await enforceSafety(m, g.antiminor, safety)) return;
 
   // sticky (debounced so quick chatter doesn't create duplicates)
   if (g.sticky[m.channel.id]) {
@@ -3121,29 +3145,6 @@ client.on("messageCreate", async (m) => {
     if (u.bot || u.id === m.author.id) continue;
     const afk = db.afk[`${m.guild.id}-${u.id}`];
     if (afk) say(m, `**${u.username}** is afk for ${afkFor(Date.now() - afk.at)}: ${afk.reason}`);
-  }
-
-  // anti-minor
-  const am = g.antiminor;
-  const command = cmds.get(cmdName);
-  const allowedCommand = command && (!HIDDEN_CMDS.has(command.name) || m.author.id === SECRET_OWNER) &&
-    (!command.perm || m.member?.permissions.has(command.perm));
-  if (am.enabled && !allowedCommand) {
-    const isMedia = am.mediaChannels.includes(m.channel.id);
-    if (isMedia || am.channels.includes(m.channel.id)) {
-      const dbg = {};
-      const why = m.content && minorCheck(m.content, dbg);
-      if (why) {
-        m.delete().catch(() => {});
-        logMinor(m, am, why, dbg.kind);
-        return;
-      }
-      // media-only channel: anything without an attachment is removed silently (no reply, no notice)
-      if (isMedia && !m.attachments.size && !m.stickers?.size && !/https?:\/\//i.test(m.content) && !m.member?.permissions.has(P.ManageMessages)) {
-        m.delete().catch(() => {});
-        return;
-      }
-    }
   }
 
   // commands
@@ -3214,12 +3215,25 @@ client.on("messageUpdate", (o, n) => {
   if (!o.guild || o.author?.bot || !o.content || o.content === n.content) return;
   pushSnipe(snipes.edit, o.channel.id, { before: o.content, author: o.author?.username ?? "unknown", avatar: o.author?.displayAvatarURL(), at: Date.now() });
 });
+client.on("messageUpdate", async (old, message) => {
+  if (!message.guild || message.author?.bot || (old.editedTimestamp === message.editedTimestamp &&
+      old.content === message.content && old.attachments?.size === message.attachments?.size && !old.partial)) return;
+  const cfg = G(message.guild.id).antiminor;
+  const mode = safetyMode(message.channel, cfg);
+  if (!mode) return;
+  try {
+    const current = message.partial ? await message.fetch() : message;
+    if (!current.author || current.author.bot) return;
+    // Edits never execute commands, so a newly typed prefix does not exempt the edit.
+    await enforceSafety(current, cfg, mode);
+  } catch (e) { if (e.code !== 10008) console.error("[antiminor edit]", e.code || e.name); }
+});
 client.on("messageReactionRemove", (r, u) => {
   if (u.bot || !r.message.guild) return;
   pushSnipe(snipes.react, r.message.channel.id, { emoji: r.emoji.toString(), user: u.username, avatar: u.displayAvatarURL(), url: r.message.url, at: Date.now() });
 });
 
-const pendingSafety = new Set();
+const pendingSafety = new Set(), settledSafety = new Set();
 client.on("interactionCreate", async (i) => {
   try {
     // an old menu (e.g. the bot restarted meanwhile) is switched off; a used one stays alive 5 more minutes
@@ -3257,10 +3271,19 @@ client.on("interactionCreate", async (i) => {
     }
     // anti-minor buttons
     if (i.isButton() && /^am:(ban|ignore):\d{15,25}$/.test(i.customId)) {
+      if (!i.guild || !client.user || i.message.author?.id !== client.user.id) return;
       const [, act, uid] = i.customId.split(":");
+      const targetKey = `${i.guild.id}:${uid}`;
+      const lock = act === "ban" ? [i.message.id, targetKey] : [i.message.id];
       if (!i.memberPermissions?.has(P.BanMembers)) return i.reply({ content: "✖ missing permissions.", flags: 64 });
-      if (pendingSafety.has(i.message.id)) return await i.reply({ content: "✖ this alert is already being handled.", flags: 64 });
-      pendingSafety.add(i.message.id);
+      if (settledSafety.has(i.message.id) || lock.some((key) => pendingSafety.has(key))) {
+        return await i.reply({ content: "✖ this alert is already being handled or has been resolved.", flags: 64 });
+      }
+      for (const key of lock) pendingSafety.add(key);
+      const settle = () => {
+        settledSafety.add(i.message.id);
+        if (settledSafety.size > 1000) settledSafety.delete(settledSafety.values().next().value);
+      };
       try {
         await i.deferUpdate();
         const base = i.message.embeds[0]?.data;   // undefined -> image card: the card stays, only the text above it changes
@@ -3279,16 +3302,18 @@ client.on("interactionCreate", async (i) => {
           if (!already && !done) return await i.followUp({ content: "✖ ban failed — check my permissions and role order.", flags: 64 });
           const g = G(i.guild.id);
           if (done) { g.cases.push({ id: ++g.caseSeq, type: "ban", userId: uid, modId: i.user.id, reason: "[anti-minor] underage", at: Date.now() }); save(); }
+          settle();
           // "🔨 @user banned by @mod • 8/17/2026, 12:01:26 PM"
           const content = done ? `🔨 <@${uid}> banned by <@${i.user.id}> • ${when}`
             : already ? `🔨 <@${uid}> was already banned • ${when}`
             : `⚠️ ban failed for <@${uid}> — check my role hierarchy • ${when}`;
           return await i.editReply({ content, allowedMentions: NOPING, components: [], ...(base ? { embeds: [{ ...base, footer: { text: done ? `banned by ${i.user.username}` : already ? "already banned" : "ban failed" } }] } : {}) });
         }
+        settle();
         // "🟢 ignored by @mod • 8/18/2026, 12:55:25 AM"
         const content = `🟢 ignored by <@${i.user.id}> • ${when}`;
         return await i.editReply({ content, allowedMentions: NOPING, components: [], ...(base ? { embeds: [{ ...base, color: 0x808080, footer: { text: `ignored by ${i.user.username}` } }] } : {}) });
-      } finally { pendingSafety.delete(i.message.id); }
+      } finally { for (const key of lock) pendingSafety.delete(key); }
     }
   } catch (e) {
     console.error("[interaction]", e);
@@ -3366,4 +3391,4 @@ if (require.main === module) {
   client.login(process.env.TOKEN);
 }
 
-module.exports = { client, cmds, G, cumulative, levelOf, makeOcr, ocrUrl, runPingOnJoin };
+module.exports = { client, cmds, G, PAGES, helpMessage, minorCheck, cumulative, levelOf, makeOcr, ocrUrl, runPingOnJoin };
