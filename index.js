@@ -376,7 +376,7 @@ async function renderCard(o) {
     : b.text !== undefined ? { ...b, text: sf(b.text) || "—" } : b);
   // load every image in parallel (cached, 2.5s max each) so slow CDN requests never stack up
   const imgs = {};
-  await Promise.all([...new Set([o.iconUrl, ...blocks.map((b) => b.lb?.avatar), ...blocks.map((b) => b.image)].filter(Boolean))]
+  await Promise.all([...new Set([o.iconUrl, o.bannerUrl, ...blocks.map((b) => b.lb?.avatar), ...blocks.map((b) => b.image)].filter(Boolean))]
     .map((u) => getImage(u).then((i) => { imgs[u] = i; }).catch(() => {})));
   // tone: good = green, bad = red, neutral = gray (no tone = default gray badge)
   const TONE = { good: ["#143a29", "#4ade80", "74,222,128"], bad: ["#3f1a23", "#ff6b81", "255,90,110"], neutral: ["#34343a", "#b0b0b8", null] }[o.tone] || ["#3b3b41", "#d0d0d5", null];
@@ -449,14 +449,31 @@ async function renderCard(o) {
 
   // card + shadow
   paintCard(ctx, CX, CY, CW, bottom - CY);
-  // default pink glow (settings cards without banner); the state is shown only by the badge
-  if (o.glow) {
+  // Keep the banner within the existing header and fade it into the card body.
+  const banner = o.bannerUrl && imgs[o.bannerUrl];
+  if (banner || o.glow) {
     ctx.save();
     roundRect(ctx, CX, CY, CW, bottom - CY, 100); ctx.clip();
     const gh = Math.min(520, bottom - CY);
-    const glow = ctx.createLinearGradient(0, CY, 0, CY + gh);
-    glow.addColorStop(0, "rgba(255,45,138,0.22)"); glow.addColorStop(1, "rgba(255,45,138,0)");
-    ctx.fillStyle = glow; ctx.fillRect(CX, CY, CW, gh);
+    if (banner) {
+      const header = createCanvas(CW, gh), hc = header.getContext("2d");
+      const scale = Math.max(CW / banner.width, gh / banner.height);
+      const w = banner.width * scale, h = banner.height * scale;
+      hc.drawImage(banner, (CW - w) / 2, (gh - h) / 2, w, h);
+      hc.fillStyle = "rgba(19,19,23,0.52)";
+      hc.fillRect(0, 0, CW, gh);
+      hc.globalCompositeOperation = "destination-in";
+      const fade = hc.createLinearGradient(0, 0, 0, gh);
+      fade.addColorStop(0, "rgba(0,0,0,1)");
+      fade.addColorStop(0.6, "rgba(0,0,0,0.8)");
+      fade.addColorStop(1, "rgba(0,0,0,0)");
+      hc.fillStyle = fade; hc.fillRect(0, 0, CW, gh);
+      ctx.drawImage(header, CX, CY);
+    } else {
+      const glow = ctx.createLinearGradient(0, CY, 0, CY + gh);
+      glow.addColorStop(0, "rgba(255,45,138,0.22)"); glow.addColorStop(1, "rgba(255,45,138,0)");
+      ctx.fillStyle = glow; ctx.fillRect(CX, CY, CW, gh);
+    }
     ctx.restore();
   }
   paintBorder(ctx, CX, CY, CW, bottom - CY);
@@ -486,7 +503,7 @@ async function renderCard(o) {
       ctx.fillText((o.icon || o.title || "?")[0].toUpperCase(), IX + IS / 2, IY + IS / 2 + 4); ctx.textAlign = "left";
     }
     ctx.fillStyle = dotColor; ctx.beginPath(); ctx.arc(372, 281, 8, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = C.head; ctx.font = F("m", 26); ctx.letterSpacing = "5px";
+    ctx.fillStyle = banner ? "#d3d3db" : C.head; ctx.font = F("m", 26); ctx.letterSpacing = "5px";
     ctx.fillText(o.eyebrow.toUpperCase(), 401, 282); ctx.letterSpacing = "0px";
     ctx.fillStyle = C.white; ctx.font = F("b", 68);
     ctx.fillText(fit(ctx, o.title, R - 366), 366, 348);
@@ -750,7 +767,16 @@ function stateOf(enabled, configured) {
 }
 const err = (m, t, mode) => note(m, false, t, mode);
 
-const sendCard = (m, o) => card(m, { title: m.guild.name, icon: m.guild.name, iconUrl: m.guild.iconURL({ extension: "png", size: 256 }), ...o });
+// Only the guild's own Discord banner is used; missing or unavailable banners
+// keep the original glow. URLs are refreshed when Discord changes the hash.
+const guildBanner = (guild) => {
+  try { return guild?.bannerURL?.({ extension: "png", size: 2048 }) || null; }
+  catch { return null; }
+};
+const sendCard = (m, o) => card(m, {
+  title: m.guild.name, icon: m.guild.name, iconUrl: m.guild.iconURL({ extension: "png", size: 256 }),
+  ...(o.glow ? { bannerUrl: guildBanner(m.guild) } : {}), ...o,
+});
 const chLabel = (m, id) => (m.guild.channels.cache.get(id) ? "#" + m.guild.channels.cache.get(id).name : "unknown channel");
 const roleLabel = (m, id) => (m.guild.roles.cache.get(id) ? "@" + m.guild.roles.cache.get(id).name : "unknown role");
 const userName = async (m, id) => (await m.client.users.fetch(id).catch(() => null))?.username ?? "unknown user";
@@ -2315,7 +2341,7 @@ async function welcomeImage(mem) {
   return renderCard({
     eyebrow: "Welcome", title: mem.displayName || mem.user.username, icon: mem.user.username,
     iconUrl: mem.user.displayAvatarURL({ extension: "png", size: 256 }),
-    badge: "NEW MEMBER", tone: "good", glow: true,
+    badge: "NEW MEMBER", tone: "good", glow: true, bannerUrl: guildBanner(mem.guild),
     blocks: [{ label: "Server", value: mem.guild.name }, { label: "Member", value: "#" + n }],
     footL: mem.guild.name, footR: "member #" + n,
   });
