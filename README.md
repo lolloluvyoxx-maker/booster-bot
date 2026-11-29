@@ -30,4 +30,25 @@ Run `npm test` to verify command dispatch, moderation imports and its OCR, XP im
 - To set up `,pingonjoin`, add the target with `,pingonjoin channel #welcome`, then enable it with `,pingonjoin on`. Run `,pingonjoin test` to see which channels delivered a welcome, which used text because the card was unavailable, and whether ghost ping cleanup failed. The bot needs the privileged **Server Members Intent** to receive join events and permission to send messages in the welcome channel. It needs **Attach Files** there to include a card.
 
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:00d0c2a427224e055f205e8537ddc34c20766754fe60f2fcc2631cddd37502a8 -->
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+### Recover existing levels from Discord roles
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:ee7a02979c9efecdd16a25592bc2a625cdefe287b5fb9edd8bf622f2cd9c771e -->
+
+1. Map each existing level role with `,levelreward map <level> <@role>` if it isn't already configured. This registers the mapping without giving the role to anyone. Use a different role for each level.
+
+<!-- /coderabbit-ai-generated:v1 -->
+2. Run `,levelling sync preview` to see how many members match and how many XP totals would increase.
+3. Run `,levelling sync` to apply the sync. It requires **Manage Server**, and the bot needs the **Server Members Intent** enabled. Both `levelling` and `leveling` follow the server's configured prefix.
+
+If a member has several configured roles, sync uses the highest one. It only increases XP up to the minimum for that level, preserves any higher XP or progress already tracked, and leaves the member's roles unchanged. XP within a level can't be recovered from a role alone. The bot records the recovered reward level so ordinary XP gains continue with later rewards. If the member scan fails or the role configuration changes during the scan, the sync doesn't apply any updates. Leveling must be enabled for members to earn XP from new messages.
+
+
 <!-- /coderabbit-ai-generated:v1 -->

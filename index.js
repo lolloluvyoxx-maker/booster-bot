@@ -24,6 +24,8 @@ const { pages: musicPages, registerMusic } = require("./music");
 
 const { count, MOD_KINDS: MS_KINDS, parseModStats, parseXpRows } = require("./leaderboard-import");
 
+const { LevelSyncError, syncLevelRoles } = require("./level-sync");
+
 const PINK = 0xff2d8a;
 
 // ---------------------------------------------------------------------
@@ -42,12 +44,13 @@ db.afk ||= {};
 let dirty = false;
 const save = () => { dirty = true; };
 function flush() {
-  if (!dirty) return;
+  if (!dirty) return true;
   dirty = false;
   try {
     fs.writeFileSync(DB_PATH + ".tmp", JSON.stringify(db, null, 2));
     fs.renameSync(DB_PATH + ".tmp", DB_PATH);
-  } catch (e) { dirty = true; console.error("[save]", e.message); }
+    return true;
+  } catch (e) { dirty = true; console.error("[save]", e.code || e.name); return false; }
 }
 
 const DEFAULTS = () => ({
@@ -118,9 +121,9 @@ const PAGES = {
     ["addxp", "<@user> <amount>", "grant (or, with a negative amount, remove) xp from a member"],
     ["leaderboard", "", "show the server xp leaderboard"],
     ["levelchannel", "<#channel | here>", "choose where level-up messages are sent (`#channel` or `here`)"],
-    ["leveling", "[on|off]", "toggle the leveling system on or off for this server"],
+    ["leveling", "[on|off|sync]", "toggle leveling or recover XP from existing level roles"],
     ["levelmessage", "[text | reset]", "customise the level-up announcement ({user} and {level})"],
-    ["levelreward", "[add <level> <@role> | remove <level>]", "manage roles awarded at certain levels"],
+    ["levelreward", "[add|map|remove]", "manage roles awarded at certain levels"],
   ] },
   4: { cat: "Leveling", rows: [
     ["lbread", "[preview|apply|roles|export]", "read XP from a pasted leaderboard or level roles"],
@@ -958,11 +961,11 @@ const levelOf = (total) => {
 const xpOf = (g, uid) => (g.xp[uid] ||= { total: 0, last: 0 });
 
 // give reward roles up to `level`; with remove=true also take away the ones above it
-async function applyRewards(member, g, level, remove = false) {
+async function applyRewards(member, g, level, remove = false, above = 0) {
   if (!member) return;
   for (const [lvl, roleId] of Object.entries(g.levelRewards)) {
     const has = member.roles.cache.has(roleId);
-    if (level >= Number(lvl) && !has) await member.roles.add(roleId).catch(() => {});
+    if (level >= Number(lvl) && Number(lvl) > above && !has) await member.roles.add(roleId).catch(() => {});
     else if (remove && level < Number(lvl) && has) await member.roles.remove(roleId).catch(() => {});
   }
 }
@@ -1754,10 +1757,62 @@ def("botclear", P.ManageMessages, async (m) => {
 });
 
 // ---- leveling
-def("leveling", P.ManageGuild, async (m, a) => {
+const levelSyncs = new Set();
+async function runLevelSync(m, p, preview) {
+  const id = m.guild.id;
+  if (levelSyncs.has(id)) return info(m, "a level sync is already running in this server");
+  levelSyncs.add(id);
+  try {
+    const status = await m.reply({ content: "Reading existing level roles…", allowedMentions: { parse: [], repliedUser: false } }).catch(() => null);
+    let result;
+    try {
+      const signal = AbortSignal.timeout(180_000);
+      result = await syncLevelRoles({
+        guild: m.guild, getState: () => G(id), cumulative, preview,
+        listPage: (query) => m.client.rest.get(Routes.guildMembers(id), { query: new URLSearchParams(query), signal }),
+        commit: (state, next) => {
+          const old = state.xp, wasDirty = dirty;
+          state.xp = next;
+          save();
+          if (!flush()) {
+            state.xp = old;
+            dirty = wasDirty;
+            throw new LevelSyncError("Couldn't save the XP database. No sync changes were applied; check storage and try again.");
+          }
+        },
+      });
+    } catch (e) {
+      const message = e instanceof LevelSyncError ? e.message : "Couldn't complete the member scan. Check the Server Members Intent and try again. No sync changes were applied.";
+      if (!(e instanceof LevelSyncError)) console.error("[level sync]", e.code || e.name);
+      if (status) await status.edit({ content: message, allowedMentions: { parse: [] } }).catch(() => say(m, message));
+      else await say(m, message);
+      return;
+    }
+    const title = preview ? "Level sync preview" : "Level sync complete";
+    const summary = [
+      `${result.scanned.toLocaleString("en-US")} members scanned · ${result.matched.toLocaleString("en-US")} with level roles`,
+      `${result.raised.toLocaleString("en-US")} XP totals ${preview ? "to increase" : "increased"}`,
+      `${result.rewardHistory.toLocaleString("en-US")} reward histories ${preview ? "to record" : "recorded"}`,
+    ];
+    const rendered = await card(m, {
+      eyebrow: "XX • Leveling", title, badge: preview ? "PREVIEW" : "SYNCED", tone: preview ? "neutral" : "good",
+      blocks: summary.map((text) => ({ text })), footL: p + "levelling sync", footR: m.guild.name,
+    });
+    if (rendered) await status?.delete().catch(() => {});
+    else if (status) await status.edit({ content: [title, ...summary].join("\n"), allowedMentions: { parse: [] } }).catch(() => say(m, [title, ...summary].join("\n")));
+    else await say(m, [title, ...summary].join("\n"));
+  } finally { levelSyncs.delete(id); }
+}
+
+def(["leveling", "levelling"], P.ManageGuild, async (m, a, p) => {
   const g = G(m.guild.id);
   const v = (a[0] || "").toLowerCase();
-  if (v !== "on" && v !== "off") return say(m, `leveling is currently **${g.leveling ? "on" : "off"}**. use \`leveling <on|off>\`.`);
+  if (v === "sync") {
+    const mode = a[1]?.toLowerCase();
+    if (a.length > 2 || (mode && mode !== "preview")) return usage(m, p, "levelling sync [preview]");
+    return runLevelSync(m, p, mode === "preview");
+  }
+  if (v !== "on" && v !== "off") return say(m, `leveling is currently **${g.leveling ? "on" : "off"}**. Use \`${p}levelling <on|off|sync>\`.`);
   g.leveling = v === "on";
   save();
   ok(m, `leveling **${g.leveling ? "enabled" : "disabled"}**`);
@@ -1785,9 +1840,21 @@ def("levelmessage", P.ManageGuild, async (m, a) => {
 def("levelreward", P.ManageGuild, async (m, a, p) => {
   const g = G(m.guild.id);
   const sub = (a[0] || "list").toLowerCase();
-  if (sub === "add") {
-    const lvl = parseInt(a[1], 10), role = getRole(m, a.slice(2).join(" "));
-    if (!lvl || lvl < 1 || lvl > 1000 || !role) return usage(m, p, "levelreward add <level> <@role>");
+  if (sub === "add" || sub === "map") {
+    const lvl = sub === "map" ? (/^[1-9]\d*$/.test(a[1] || "") ? Number(a[1]) : NaN) : parseInt(a[1], 10);
+    const role = getRole(m, a.slice(2).join(" "));
+    if (!lvl || lvl < 1 || lvl > 1000 || !role) return usage(m, p, `levelreward ${sub} <level> <@role>`);
+    if (sub === "map") {
+      if (role.id === m.guild.id) return err(m, "the everyone role cannot represent a level");
+      if (Object.entries(g.levelRewards).some(([level, id]) => id === role.id && Number(level) !== lvl)) {
+        return err(m, "that role is already mapped to a different level");
+      }
+      if (g.levelRewards[lvl] && g.levelRewards[lvl] !== role.id) {
+        return err(m, "this level already has a different reward role; remove that mapping first");
+      }
+      g.levelRewards[lvl] = role.id; save();
+      return ok(m, `mapped **${role.name}** to level **${lvl}**; member roles were left unchanged`);
+    }
     const me = m.guild.members.me;
     if (role.managed || (me && role.position >= me.roles.highest.position)) return err(m, "i can't give that role — it's managed or above my highest role");
     g.levelRewards[lvl] = role.id; save();
@@ -3034,7 +3101,8 @@ client.on("messageCreate", async (m) => {
       const configured = g.levelChannel && m.guild.channels.cache.get(g.levelChannel);
       const ch = configured?.isSendable?.() ? configured : m.channel;
       ch.send({ embeds: [embed(text)] }).catch(() => {});
-      await applyRewards(m.member, g, after);
+      const alreadyEarned = Math.min(u.syncedRewardLevel ?? 0, before);
+      await applyRewards(m.member, g, after, false, alreadyEarned);
     }
   }
 });
