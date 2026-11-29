@@ -48,7 +48,23 @@ Run `npm test` to verify command dispatch, moderation imports and its OCR, XP im
 2. Run `,levelling sync preview` to see how many members match and how many XP totals would increase.
 3. Run `,levelling sync` to apply the sync. It requires **Manage Server**, and the bot needs the **Server Members Intent** enabled. Both `levelling` and `leveling` follow the server's configured prefix.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:a64da6dd348040a0c3c1216be8e66205b0a21d36fc60d252c2d6b6eed024c37b -->
+
 If a member has several configured roles, sync uses the highest one. It only increases XP up to the minimum for that level, preserves any higher XP or progress already tracked, and leaves the member's roles unchanged. XP within a level can't be recovered from a role alone. The bot records the recovered reward level so ordinary XP gains continue with later rewards. If the member scan fails or the role configuration changes during the scan, the sync doesn't apply any updates. Leveling must be enabled for members to earn XP from new messages.
+
+### Recover levels from DJK’s announcement channel
+
+1. Copy the user ID of the original DJK bot that posted the announcements. Run `,levelling sync #levels <DJK_ID> preview`.
+2. Check the recognized announcements, current member count, and any linked examples the parser could not verify. Then run `,levelling sync #levels <DJK_ID>` to apply.
+
+The bot reads the channel all the way to the oldest available message. It accepts announcements such as `<@USER_ID> has reached lvl **19**` from the specified bot. It matches real Discord mentions by ID and takes the highest observed level for each current member. Reward mentions at the end of an announcement are ignored. Configured roles still provide a fallback for missing history or a higher confirmed level. Role mappings are optional in channel mode.
+
+Re-running the sync never reduces XP. Deleted announcements, levels that were never posted, and progress within a level cannot be recovered from the channel. An incomplete scan, unreadable source, or ambiguous announcement blocks saves. The bot and command user need **View Channel** and **Read Message History** in the source channel; enable both **Message Content Intent** and **Server Members Intent** for the bot. For a long scan, `,levelling sync cancel` stops it before saving. The scan starts at the newest page available when it begins; re-run if new announcements arrived during the scan.
+
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 
 <!-- /coderabbit-ai-generated:v1 -->

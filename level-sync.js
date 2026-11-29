@@ -3,12 +3,12 @@ const SNOWFLAKE = /^\d{1,20}$/;
 
 class LevelSyncError extends Error {}
 
-function rewardMapping(guild, rewards, cumulative) {
+function rewardMapping(guild, rewards, cumulative, allowEmpty = false) {
   if (!rewards || typeof rewards !== "object" || Array.isArray(rewards)) {
     throw new LevelSyncError("The level reward configuration is invalid.");
   }
   const entries = Object.entries(rewards);
-  if (!entries.length) throw new LevelSyncError("Configure the existing level roles with levelreward map before syncing.");
+  if (!entries.length && !allowEmpty) throw new LevelSyncError("Configure the existing level roles with levelreward map before syncing.");
   const byRole = new Map();
   for (const [key, id] of entries) {
     const level = Number(key);
@@ -21,11 +21,13 @@ function rewardMapping(guild, rewards, cumulative) {
   return { byRole, signature: JSON.stringify(entries.sort(([a], [b]) => Number(a) - Number(b))) };
 }
 
-async function syncLevelRoles({ guild, getState, listPage, cumulative, commit, preview = false }) {
-  const { byRole, signature } = rewardMapping(guild, getState().levelRewards, cumulative);
+async function syncLevelRoles({ guild, getState, listPage, cumulative, commit, preview = false, history, signal }) {
+  const { byRole, signature } = rewardMapping(guild, getState().levelRewards, cumulative, Boolean(history));
+  let matchedLogs = 0, rolesOnly = 0;
   const minimums = new Map();
   let after = "0", scanned = 0;
   for (;;) {
+    signal?.throwIfAborted();
     const page = await listPage({ limit: PAGE_SIZE, after });
     if (!Array.isArray(page) || page.length > PAGE_SIZE) throw new LevelSyncError("Discord returned an invalid member page.");
     const ids = new Set();
@@ -45,6 +47,11 @@ async function syncLevelRoles({ guild, getState, listPage, cumulative, commit, p
         const reward = byRole.get(role);
         if (reward && (!highest || reward.level > highest.level)) highest = reward;
       }
+      const loggedLevel = history?.levels.get(id);
+      if (loggedLevel !== undefined) {
+        matchedLogs++;
+        if (!highest || loggedLevel > highest.level) highest = { level: loggedLevel, total: cumulative(loggedLevel) };
+      } else if (highest) rolesOnly++;
       if (highest) minimums.set(id, highest);
     }
     scanned += page.length;
@@ -54,8 +61,10 @@ async function syncLevelRoles({ guild, getState, listPage, cumulative, commit, p
 
   // Re-read state after the last request to preserve XP gained during the scan.
   if (!scanned && guild.memberCount > 0) throw new LevelSyncError("Discord returned no members for this server. Try the sync again.");
+  signal?.throwIfAborted();
+  if (history && !preview && !matchedLogs) throw new LevelSyncError("No recognized announcements belong to current members. No sync changes were saved.");
   const state = getState();
-  if (rewardMapping(guild, state.levelRewards, cumulative).signature !== signature) {
+  if (rewardMapping(guild, state.levelRewards, cumulative, Boolean(history)).signature !== signature) {
     throw new LevelSyncError("The level reward configuration changed during the scan. Run sync again.");
   }
   if (!state.xp || typeof state.xp !== "object" || Array.isArray(state.xp)) {
@@ -78,7 +87,8 @@ async function syncLevelRoles({ guild, getState, listPage, cumulative, commit, p
     }
   }
   if (next) commit(state, next);
-  return { scanned, matched: minimums.size, raised, rewardHistory };
+  return { scanned, matched: minimums.size, raised, rewardHistory,
+    ...(history ? { matchedLogs, rolesOnly, unmatchedLogs: history.levels.size - matchedLogs } : {}) };
 }
 
 module.exports = { LevelSyncError, syncLevelRoles };
