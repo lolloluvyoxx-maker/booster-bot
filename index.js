@@ -454,12 +454,13 @@ async function renderCard(o) {
   if (banner || o.glow) {
     ctx.save();
     roundRect(ctx, CX, CY, CW, bottom - CY, 100); ctx.clip();
-    const gh = Math.min(520, bottom - CY);
     if (banner) {
+      // Reference card: full 1816px width, with the banner fading out at y=316.
+      const gh = Math.min(Math.round(CW * 264 / 1816), bottom - CY);
       const header = createCanvas(CW, gh), hc = header.getContext("2d");
       const scale = Math.max(CW / banner.width, gh / banner.height);
       const w = banner.width * scale, h = banner.height * scale;
-      hc.drawImage(banner, (CW - w) / 2, (gh - h) / 2, w, h);
+      hc.drawImage(banner, (CW - w) / 2, (gh - h) * 0.59, w, h);
       hc.fillStyle = "rgba(19,19,23,0.52)";
       hc.fillRect(0, 0, CW, gh);
       hc.globalCompositeOperation = "destination-in";
@@ -470,6 +471,7 @@ async function renderCard(o) {
       hc.fillStyle = fade; hc.fillRect(0, 0, CW, gh);
       ctx.drawImage(header, CX, CY);
     } else {
+      const gh = Math.min(520, bottom - CY);
       const glow = ctx.createLinearGradient(0, CY, 0, CY + gh);
       glow.addColorStop(0, "rgba(255,45,138,0.22)"); glow.addColorStop(1, "rgba(255,45,138,0)");
       ctx.fillStyle = glow; ctx.fillRect(CX, CY, CW, gh);
