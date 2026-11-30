@@ -14,7 +14,7 @@ function split(data) {
     boostMembers = new Map(),
     audits = new Map();
   for (const [g, record] of Object.entries(data.guilds || {})) {
-    const { xp: rows, booster, boosterState, ...rest } = record;
+    const { xp: rows, booster, boosterState, pendingLevelAnnouncements, ...rest } = record;
     guilds[g] = rest;
     if (booster || boosterState) {
       const {
@@ -66,6 +66,11 @@ ALTER TABLE member_xp ADD COLUMN IF NOT EXISTS present boolean NOT NULL DEFAULT 
 CREATE INDEX IF NOT EXISTS xp_rank_order ON member_xp(guild_id,total DESC,user_id);
 CREATE TABLE IF NOT EXISTS booster_member(guild_id text NOT NULL,user_id text NOT NULL,data json NOT NULL,PRIMARY KEY(guild_id,user_id));
 CREATE TABLE IF NOT EXISTS booster_kick_audit(guild_id text NOT NULL,ordinal int NOT NULL,data json NOT NULL,PRIMARY KEY(guild_id,ordinal));
+CREATE TABLE IF NOT EXISTS level_announcement_outbox(
+ ordinal bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+ guild_id text NOT NULL, id text NOT NULL UNIQUE, payload json NOT NULL
+);
+CREATE INDEX IF NOT EXISTS level_outbox_guild_order ON level_announcement_outbox(guild_id,ordinal);
 CREATE TABLE IF NOT EXISTS booster_state(guild_id text PRIMARY KEY,data json NOT NULL);
 `;
 async function openPostgres(connectionString, seed, { onLost } = {}) {
@@ -200,6 +205,10 @@ async function openPostgres(connectionString, seed, { onLost } = {}) {
       [JSON.stringify(parts.base)],
     );
   }
+  const insertLevelAnnouncements = (g, entries) => c.query(
+    "INSERT INTO level_announcement_outbox(guild_id,id,payload) SELECT $1, value->>'id', value FROM json_array_elements($2::json) WITH ORDINALITY AS items(value, position) ORDER BY position",
+    [g,JSON.stringify(entries)],
+  );
   try {
     await c.connect();
     if (
@@ -233,6 +242,9 @@ async function openPostgres(connectionString, seed, { onLost } = {}) {
       );
       if (backup.rowCount) {
         const parts = split(row.data);
+        for (const [g,state] of Object.entries(row.data.guilds || {})) {
+          if (state.pendingLevelAnnouncements?.length) await insertLevelAnnouncements(g,state.pendingLevelAnnouncements);
+        }
         await persist(parts);
         row.data = parts.base;
       }
@@ -339,7 +351,16 @@ async function openPostgres(connectionString, seed, { onLost } = {}) {
             rows: rows.map((r) => [r.user_id, { total: Number(r.total) }]),
           };
         }),
-      award: (g, u, amount, cooldown) =>
+      pendingLevelAnnouncements: (g) => run(async () => (await c.query(
+        "SELECT payload FROM level_announcement_outbox WHERE guild_id=$1 ORDER BY ordinal LIMIT 100",[g],
+      )).rows.map(r=>r.payload)),
+      exportLevelAnnouncements: () => run(async () => (await c.query(
+        "SELECT guild_id,payload FROM level_announcement_outbox ORDER BY ordinal",
+      )).rows),
+      acknowledgeLevelAnnouncement: (g,id) => run(() => c.query(
+        "DELETE FROM level_announcement_outbox WHERE guild_id=$1 AND id=$2",[g,id],
+      )),
+      award: (g, u, amount, cooldown, makeAnnouncements) =>
         run(async () => {
           safe(amount, "award");
           safe(cooldown, "cooldown");
@@ -351,7 +372,7 @@ async function openPostgres(connectionString, seed, { onLost } = {}) {
               actor: u,
               reason: "eligible message",
             });
-            return c.query(
+            const result = await c.query(
               `INSERT INTO member_xp(guild_id,user_id,total,last_award_at)
           VALUES($1,$2,$3,floor(extract(epoch from clock_timestamp())*1000)::bigint)
           ON CONFLICT(guild_id,user_id) DO UPDATE SET total=least(9007199254740991,member_xp.total+excluded.total),
@@ -359,6 +380,11 @@ async function openPostgres(connectionString, seed, { onLost } = {}) {
           RETURNING total,last_award_at`,
               [g, u, amount, cooldown],
             );
+            if (result.rows[0] && makeAnnouncements) {
+              const entries = makeAnnouncements(safe(result.rows[0].total, "XP"));
+              if (entries.length) await insertLevelAnnouncements(g,entries);
+            }
+            return result;
           });
           if (!r) return null;
           const key = keyOf(g, u),

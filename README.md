@@ -128,7 +128,14 @@ Existing installations continue periodic role reconciliation until explicitly op
 ### XP, rewards and rankings
 
 - `,levelling on|off`, `,levelling status [@member]`, `,levelling doctor`: enable chat XP, inspect cooldown and diagnose delivery. Enable **Message Content** and **Server Members** intents in the Developer Portal. The bot requests both at startup. In both guilds grant **Manage Roles** and place the bot above its managed roles; allow **View Channel / Send Messages / Attach Files** where appropriate.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:60bc79e8381d95d6608a3461865ca68bbeedffd1b1ab0c03f1adc85a1a4f3df0 -->
+
 - Level L costs **5L² + 50L + 100 XP** to reach L+1. Defaults: 15–25 XP per ordinary message, once every 60 seconds; consecutive copies of the last awarded text within 120 seconds do not earn XP. Bot, webhook, system and recognized command messages are excluded. The duplicate digest is held in a bounded memory cache; the PostgreSQL cooldown survives restarts.
+- Set a dedicated announcement channel with `,levelchannel #levels`. Every level crossed by a chat XP award gets its own message. When a channel is configured, pending messages are saved with XP and retried there instead of being posted in chat. If the channel is deleted or the bot loses permission, fix the permissions or set a new channel to resume delivery. The default chat destination (or `,levelchannel here`) still sends to the originating channel without a persistent retry queue. Sync and imports do not generate chat level-up announcements.
+
+<!-- /coderabbit-ai-generated:v1 -->
 - `,levelling cooldown <5–300>`; `,levelling config range <min> <max>` (1–1000); `config length <1–1000>`; `config duplicate <0–3600>` seconds; `config exclude channel|role <ID> on|off`; `config multiplier channel|role <ID> <0.1–10>` or `config multiplier boost <0.1–10>`. Use the full `,levelling config` prefix for each. Highest matching role multiplier × channel multiplier × booster multiplier; round once, minimum 1 XP.
 - `,levelreward mode stack|replace`: stack is the default. Replace keeps the highest eligible mapped role. Only configured reward IDs are managed. A confirmed sync preserves previous progress; routine awards do not backfill below the recovered floor. Rejoining restores the configured rewards. Reconciliation runs every five minutes, in batches, and after relevant Discord role events. Failed periodic attempts back off up to six hours.
 - `,rank [@member]`, `,lb` and `,leaderboard` show the active guild leaderboard; ties use ascending user ID. PostgreSQL ranking waits for roster verification. Pages are cached for three seconds. Former members are retained by default; `,levelling purge <days>` allows removal of XP after a verified absence (0 disables, PostgreSQL roster job). History is retained.

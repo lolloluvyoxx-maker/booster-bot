@@ -2082,7 +2082,10 @@ def("levelchannel", P.ManageGuild, async (m, a, p) => {
   if (!ch) return usage(m, p, "levelchannel <#channel | here>");
   const bad = joinChannelError(m, ch);
   if (bad) return err(m, bad);
-  g.levelChannel = ch.id; save(); ok(m, `level-up messages will now be sent in ${ch}.`);
+  g.levelChannel = ch.id; save();
+  levelAnnouncementRetry.delete(m.guild.id);
+  void deliverLevelAnnouncements(m.guild);
+  ok(m, `level-up messages will now be sent in ${ch}.`);
 });
 def("levelmessage", P.ManageGuild, async (m, a) => {
   const g = G(m.guild.id);
@@ -2544,7 +2547,14 @@ def("db", null, async (m, args, prefix) => {
     } catch { return say(m, "Couldn't read that backup. Attach the complete JSON or gzip export in DM (up to 10 parts and 128 MiB uncompressed)."); }
   }
   try {
-    if(postgres && !attached)state=await queueDb(async()=>({...structuredClone(db),xpLedger:[...(db.xpLedger||[]),...await postgres.exportLedger()]}));
+    if(postgres && !attached)state=await queueDb(async()=>{
+      const snapshot={...structuredClone(db),xpLedger:[...(db.xpLedger||[]),...await postgres.exportLedger()]};
+      for (const {guild_id,payload} of await postgres.exportLevelAnnouncements()) {
+        const g=snapshot.guilds[guild_id]??={};
+        (g.pendingLevelAnnouncements??=[]).push(payload);
+      }
+      return snapshot;
+    });
     if (action === "export") {
       const files = await databaseAttachments(state);
       for (let i = 0; i < files.length; i++) {
@@ -3347,6 +3357,9 @@ client.once(Events.ClientReady, () => {
   const tick = () => runAutoBoosters().catch((e) => console.error("[booster autosweep]", e.code || e.name));
   const rosterTick=async()=>{for(const g of client.guilds.cache.values())await refreshRoster(g);};
   rosterTick();setInterval(rosterTick,600000).unref();
+  const announce = () => { for (const guild of client.guilds.cache.values()) deliverLevelAnnouncements(guild); };
+  announce();
+  setInterval(announce,15000).unref();
   tick(); rewardTick(); setInterval(rewardTick,300000).unref();
   setInterval(tick, BOOSTER_INTERVAL_MS).unref();
 });
@@ -3422,7 +3435,43 @@ async function enforceSafety(m, cfg, mode) {
   } finally { if (m.id) safetyRemovals.delete(m.id); }
 }
 
-const awardChat=require("./chat-xp")({withXpGuild,withRewardMember,xpWait,xpTotal,levelOf,assess,policy,getPostgres:()=>postgres,queueDb,xpCooldown,save,getDb:()=>db,fileEntry,flushFile,applyRewards,levelAnnouncement});
+const levelAnnouncementJobs = new Map(), levelAnnouncementRetry = new Map();
+function deliverLevelAnnouncements(guild) {
+  if (draining || Date.now() < (levelAnnouncementRetry.get(guild.id)||0)) return;
+  if (levelAnnouncementJobs.has(guild.id)) return levelAnnouncementJobs.get(guild.id);
+  const work = (async () => {
+    levelAnnouncementRetry.delete(guild.id);
+    const g = G(guild.id);
+    while (!draining) {
+      const entries = postgres ? await postgres.pendingLevelAnnouncements(guild.id)
+        : (g.pendingLevelAnnouncements || []).slice(0,100);
+      if (!entries.length) return;
+      for (const entry of entries) {
+        if (draining) return;
+        const id = g.levelChannel || entry.channelId;
+        const channel = guild.channels.cache.get(id) || await guild.channels.fetch?.(id);
+        if (!channel?.isSendable?.()) throw new Error("Level announcement channel unavailable");
+        await channel.send({content:entry.content,allowedMentions:{parse:[]},nonce:entry.id,enforceNonce:true});
+        if (postgres) await postgres.acknowledgeLevelAnnouncement(guild.id,entry.id);
+        else {
+          g.pendingLevelAnnouncements.shift();save();
+          if (!flushFile()) {
+            g.pendingLevelAnnouncements.unshift(entry);
+            throw new Error("Could not acknowledge level announcement");
+          }
+        }
+      }
+    }
+  })().catch(e=>{
+    levelAnnouncementRetry.set(guild.id,Date.now()+15000);
+    console.error("[level announcement pending]",guild.id,e.code||e.name);
+  })
+    .finally(()=>levelAnnouncementJobs.delete(guild.id));
+  levelAnnouncementJobs.set(guild.id,work);
+  return work;
+}
+
+const awardChat=require("./chat-xp")({withXpGuild,withRewardMember,xpWait,xpTotal,levelOf,assess,policy,getPostgres:()=>postgres,queueDb,xpCooldown,save,getDb:()=>db,fileEntry,flushFile,applyRewards,levelAnnouncement,deliverLevelAnnouncements});
 client.on("messageCreate", async (m) => {
   if (m.author.bot) return;
   if (!m.guild) {
@@ -3754,7 +3803,7 @@ if (require.main === module) {
       if (stopping) return;
       stopping = draining = true;
       clearInterval(timer);
-      await Promise.allSettled([...inflight,...xpJobs.values(),...rewardMemberJobs.values(),...boostUpdates.values()]);
+      await Promise.allSettled([...inflight,...xpJobs.values(),...rewardMemberJobs.values(),...levelAnnouncementJobs.values(),...boostUpdates.values()]);
       while(boosterJobs.size||rosterRuns.size||rewardRuns.size) await new Promise(r=>setTimeout(r,50));
       await client.destroy();
       await dbTail;
@@ -3769,4 +3818,4 @@ if (require.main === module) {
   start().catch((e) => { console.error("[startup]", e.code || e.name); process.exit(1); });
 }
 
-module.exports = { client, cmds, G, reconcileRewards, runAutoBoosters, PAGES, helpMessage, minorCheck, cumulative, levelOf, makeOcr, ocrUrl, runPingOnJoin };
+module.exports = { client, cmds, G, reconcileRewards, runAutoBoosters, deliverLevelAnnouncements, PAGES, helpMessage, minorCheck, cumulative, levelOf, makeOcr, ocrUrl, runPingOnJoin };
