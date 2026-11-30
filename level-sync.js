@@ -86,7 +86,7 @@ async function syncLevelRoles({ guild, getState, listPage, cumulative, commit, p
       next[id] = { last: 0, ...previous, total: Math.max(oldTotal, total), syncedRewardLevel: Math.max(oldFloor, level) };
     }
   }
-  if (next) commit(state, next);
+  if (next) await commit(state, next);
   return { scanned, matched: minimums.size, raised, rewardHistory,
     ...(history ? { matchedLogs, rolesOnly, unmatchedLogs: history.levels.size - matchedLogs } : {}) };
 }

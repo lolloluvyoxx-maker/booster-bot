@@ -26,6 +26,9 @@ const { count, MOD_KINDS: MS_KINDS, parseModStats, parseXpRows } = require("./le
 
 const { LevelSyncError, syncLevelRoles } = require("./level-sync");
 const { readLevelHistory } = require("./level-history");
+const { openPostgres } = require("./postgres-store");
+const { gzip, gunzip } = require("node:zlib");
+const { promisify } = require("node:util");
 const { listBoostMembers, freshBoostMember } = require("./booster-sync");
 
 const PINK = 0xff2d8a;
@@ -34,25 +37,80 @@ const PINK = 0xff2d8a;
 //  Storage
 // ---------------------------------------------------------------------
 const DB_PATH = process.env.CONFIG_PATH || path.join(__dirname, "config.json");
-let db = { guilds: {}, afk: {} };
-try { db = JSON.parse(fs.readFileSync(DB_PATH, "utf8")); }
-catch (e) {
-  // keep a copy of an unreadable config instead of silently overwriting it
-  if (e.code !== "ENOENT") { try { fs.copyFileSync(DB_PATH, DB_PATH + ".corrupt"); } catch {} console.error("[db] unreadable config, started fresh:", e.message); }
+const emptyDb = () => ({ guilds: {}, afk: {} });
+const recordObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const normalizeDb = (value) => {
+  if (!recordObject(value) || [value.guilds, value.afk].some((v) => v != null && !recordObject(v)))
+    throw new Error("Invalid bot database");
+  return { ...value, guilds: value.guilds ?? {}, afk: value.afk ?? {} };
+};
+function readFileDb() {
+  try { return normalizeDb(JSON.parse(fs.readFileSync(DB_PATH, "utf8"))); }
+  catch (e) { if (e.code === "ENOENT") return emptyDb(); throw e; }
 }
-if (!db || typeof db !== "object") db = { guilds: {}, afk: {} };
-db.guilds ||= {};
-db.afk ||= {};
-let dirty = false;
+let db = process.env.DATABASE_URL && require.main === module ? emptyDb() : readFileDb();
+let postgres, dirty = false;
 const save = () => { dirty = true; };
-function flush() {
+let dbTail = Promise.resolve();
+function queueDb(fn) {
+  const work = dbTail.then(fn);
+  dbTail = work.catch(() => {});
+  return work;
+}
+function flushFile() {
   if (!dirty) return true;
-  dirty = false;
   try {
-    fs.writeFileSync(DB_PATH + ".tmp", JSON.stringify(db, null, 2));
+    fs.writeFileSync(DB_PATH + ".tmp", JSON.stringify(db, null, 2), { mode: 0o600 });
     fs.renameSync(DB_PATH + ".tmp", DB_PATH);
+    dirty = false;
     return true;
-  } catch (e) { dirty = true; console.error("[save]", e.code || e.name); return false; }
+  } catch (e) { console.error("[save]", e.code || e.name); return false; }
+}
+let pendingFlush;
+function flush() {
+  if (!postgres) return flushFile();
+  if (pendingFlush) return pendingFlush;
+  if (!dirty) return true;
+  pendingFlush = queueDb(async () => {
+    dirty = false;
+    try { await postgres.write(db); return true; }
+    catch (e) { dirty = true; console.error("[postgres save]", e.code || e.name); return false; }
+  }).finally(() => { pendingFlush = null; });
+  return pendingFlush;
+}
+
+async function commitXp(id, state, next) {
+  const failure = () => new LevelSyncError("Couldn't save the XP database. No sync changes were applied; check storage and try again.");
+  const old = state.xp;
+  if (!postgres) {
+    const wasDirty = dirty;
+    state.xp = next; save();
+    if (!flushFile()) { state.xp = old; dirty = wasDirty; throw failure(); }
+    return;
+  }
+  // Snapshot the proposed XP before the write. Apply it to live state only after PostgreSQL accepts it.
+  const updates = Object.entries(next).filter(([uid, xp]) => xp !== old[uid]);
+  await queueDb(async () => {
+    const live = state.xp;
+    const pending = updates.map(([uid, xp]) => {
+      const current = live[uid];
+      const total = current?.total ?? 0;
+      return [uid, { ...xp, ...current, total: Math.max(xp.total, total),
+        syncedRewardLevel: Math.max(xp.syncedRewardLevel, current?.syncedRewardLevel ?? 0) }, current, total];
+    });
+    try {
+      await postgres.write({ ...db, guilds: { ...db.guilds, [id]: { ...state, xp: {
+        ...live, ...Object.fromEntries(pending.map(([uid, xp]) => [uid, xp])),
+      } } } });
+    } catch (e) { console.error("[postgres sync]", e.code || e.name); throw failure(); }
+    for (const [uid, xp, previous, total] of pending) {
+      const current = state.xp[uid];
+      if ((!current && (previous || live !== state.xp)) || (current && current.total < total)) continue;
+      state.xp[uid] = { ...xp, ...current, total: Math.max(xp.total, current?.total ?? 0),
+        syncedRewardLevel: Math.max(xp.syncedRewardLevel, current?.syncedRewardLevel ?? 0) };
+    }
+    save(); // Persist any changes that arrived during the write.
+  });
 }
 
 const DEFAULTS = () => ({
@@ -832,7 +890,7 @@ const client = new Client({
   failIfNotExists: false,
   intents: [
     GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildMessages,
-    GatewayIntentBits.MessageContent, GatewayIntentBits.GuildMessageReactions, GatewayIntentBits.GuildModeration,
+    GatewayIntentBits.DirectMessages, GatewayIntentBits.MessageContent, GatewayIntentBits.GuildMessageReactions, GatewayIntentBits.GuildModeration,
     GatewayIntentBits.GuildVoiceStates,
   ],
   partials: [Partials.Message, Partials.Channel, Partials.Reaction, Partials.User],
@@ -1845,14 +1903,7 @@ async function runLevelSync(m, p, preview, source) {
             throw new LevelSyncError("Access to the source channel changed. No sync changes were saved.");
           }
           job.cancellable = false;
-          const old = state.xp, wasDirty = dirty;
-          state.xp = next;
-          save();
-          if (!flush()) {
-            state.xp = old;
-            dirty = wasDirty;
-            throw new LevelSyncError("Couldn't save the XP database. No sync changes were applied; check storage and try again.");
-          }
+          return commitXp(id, state, next);
         },
       });
     } catch (e) {
@@ -2267,67 +2318,102 @@ def("antiminor", P.Administrator, async (m, a, p) => {
   ] });
 });
 
-// ---- unlisted database tools (server owner only)
+// ---- Unlisted database tools. Only the bot owner can access all servers.
 const DB_EXPORT_BYTES = 8 * 1024 * 1024;
-const recordObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const DB_READ_BYTES = 128 * 1024 * 1024;
+const zipDb = promisify(gzip), unzipDb = promisify(gunzip);
+const backupPart = /^xx-db\.json\.gz\.part-(\d{3})-of-(\d{3})$/;
 
-function databaseSnapshot(guildId) {
-  const prefix = guildId + "-";
-  return {
-    schemaVersion: 1, guildId, exportedAt: new Date().toISOString(),
-    data: { guild: db.guilds[guildId] ?? {}, afk: Object.fromEntries(Object.entries(db.afk).filter(([key]) => key.startsWith(prefix))) },
-  };
+async function readDatabaseBackup(files) {
+  if (!files.length || files.length > 10 || files.some((f) => f.size > DB_EXPORT_BYTES)) throw new Error("Invalid file count or size");
+  let compressed = false, ordered = files;
+  if (files.length === 1 && /\.json(?:\.gz)?$/i.test(files[0].name || "")) {
+    compressed = /\.gz$/i.test(files[0].name);
+  } else {
+    const parts = files.map((file) => ({ file, match: backupPart.exec(file.name || "") }));
+    if (parts.some(({ match }) => !match || Number(match[2]) !== files.length)) throw new Error("Missing backup parts");
+    parts.sort((a, b) => Number(a.match[1]) - Number(b.match[1]));
+    if (parts.some(({ match }, i) => Number(match[1]) !== i + 1)) throw new Error("Invalid backup sequence");
+    ordered = parts.map(({ file }) => file);
+    compressed = true;
+  }
+  const chunks = [];
+  for (const file of ordered) chunks.push(await discordAttachment(file.url, DB_EXPORT_BYTES));
+  let bytes = Buffer.concat(chunks);
+  if (compressed) bytes = await unzipDb(bytes, { maxOutputLength: DB_READ_BYTES });
+  const content = JSON.parse(bytes.toString("utf8").replace(/^\uFEFF/, ""));
+  if (content?.schemaVersion === 1 && /^\d{15,20}$/.test(content.guildId) && recordObject(content.data?.guild) &&
+      recordObject(content.data?.afk)) {
+    return normalizeDb({ guilds: { [content.guildId]: content.data.guild }, afk: content.data.afk });
+  }
+  const state = content?.schemaVersion === 2 ? content.data : content;
+  if (!recordObject(state?.guilds) || !recordObject(state?.afk) || !Object.values(state.guilds).every(recordObject)) {
+    throw new Error("Invalid backup data");
+  }
+  return state;
 }
-function readDatabaseBackup(bytes, guildId) {
-  const backup = JSON.parse(bytes.toString("utf8").replace(/^\uFEFF/, ""));
-  if (!recordObject(backup) || backup.schemaVersion !== 1 || backup.guildId !== guildId ||
-      !recordObject(backup.data?.guild) || !recordObject(backup.data?.afk) ||
-      Object.keys(backup.data.afk).some((key) => !key.startsWith(guildId + "-")) ||
-      !Number.isFinite(Date.parse(backup.exportedAt))) throw new Error("Invalid backup or different server.");
-  if ((backup.data.guild.xp !== undefined && !recordObject(backup.data.guild.xp)) ||
-      (backup.data.guild.cases !== undefined && !Array.isArray(backup.data.guild.cases))) throw new Error("Invalid backup records.");
-  return backup;
+
+async function databaseAttachments(state) {
+  const bytes = Buffer.from(JSON.stringify({ schemaVersion: 2, exportedAt: new Date().toISOString(), data: state }));
+  if (bytes.length <= DB_EXPORT_BYTES) return [new AttachmentBuilder(bytes, { name: "xx-db.json" })];
+  const compressed = await zipDb(bytes);
+  const parts = Math.ceil(compressed.length / DB_EXPORT_BYTES);
+  if (parts === 1) return [new AttachmentBuilder(compressed, { name: "xx-db.json.gz" })];
+  const pad = (i) => String(i).padStart(3, "0");
+  return Array.from({ length: parts }, (_, i) => new AttachmentBuilder(
+    compressed.subarray(i * DB_EXPORT_BYTES, (i + 1) * DB_EXPORT_BYTES),
+    { name: `xx-db.json.gz.part-${pad(i + 1)}-of-${pad(parts)}` },
+  ));
+}
+
+let ownerLookup;
+async function databaseOwner(app) {
+  if (process.env.BOT_OWNER_ID) return process.env.BOT_OWNER_ID;
+  const ownerId = (value) => value?.owner?.ownerId || value?.owner?.id;
+  if (ownerId(app) || !app?.fetch) return ownerId(app);
+  ownerLookup ??= app.fetch().then(ownerId).catch(() => null).finally(() => { ownerLookup = null; });
+  return ownerLookup;
 }
 
 def("db", null, async (m, args, prefix) => {
-  if (m.author.id !== m.guild.ownerId) return say(m, "Only the server owner can use this command.");
-  const [action] = args;
-  if (args.length !== 1 || !["export", "read"].includes(action?.toLowerCase())) {
-    return say(m, `Use \`${prefix}db export\` or \`${prefix}db read\` (optionally attach or reply to a JSON backup).`);
+  const owner = await databaseOwner(m.client?.application ?? client.application);
+  if (!owner) return say(m, "Couldn't verify the bot owner. Set BOT_OWNER_ID on the bot service and try again.");
+  if (!owner || m.author.id !== owner) return say(m, "Only the bot owner can use this command.");
+  const action = args[0]?.toLowerCase();
+  if (args.length !== 1 || !["export", "read"].includes(action)) {
+    return say(m, `Use \`${prefix}db export\` or \`${prefix}db read\`. Use DMs to inspect an attached backup privately.`);
   }
   const allow = { parse: [], repliedUser: false };
-  let backup = databaseSnapshot(m.guild.id);
-  let dm;
-  if (action.toLowerCase() === "export") {
-    const bytes = Buffer.from(JSON.stringify(backup), "utf8");
-    if (bytes.length > DB_EXPORT_BYTES) return say(m, "The database is too large for Discord export (8 MiB limit).");
-    dm = { content: `Database export for server ${m.guild.id}.`,
-      files: [new AttachmentBuilder(bytes, { name: `xx-db-${m.guild.id}.json` })], allowedMentions: allow };
-  } else {
-    const inspectingFile = Boolean(m.attachments.size || m.reference?.messageId);
-    if (inspectingFile) {
-      try {
-        const source = m.attachments.size ? m : await m.fetchReference();
-        const files = [...source.attachments.values()];
-        if (files.length !== 1 || !/\.json$/i.test(files[0].name || "") || files[0].size > DB_EXPORT_BYTES) {
-          return say(m, "Attach or reply to one JSON backup no larger than 8 MiB.");
-        }
-        backup = readDatabaseBackup(await discordAttachment(files[0].url, DB_EXPORT_BYTES), m.guild.id);
-      } catch {
-        return say(m, "Couldn't read that JSON backup. Use a download from this server’s db export.");
-      }
-    }
-    const { guild, afk } = backup.data;
-    dm = { content: [
-      inspectingFile ? "Database backup summary" : "Current database summary",
-      `Server: ${m.guild.id}`, `Snapshot: ${backup.exportedAt}`,
-      `XP records: ${Object.keys(guild.xp ?? {}).length}`, `Moderation cases: ${guild.cases?.length ?? 0}`,
-      `AFK records: ${Object.keys(afk).length}`, "No database changes made.",
-    ].join("\n"), allowedMentions: allow };
+  let state = db;
+  const attached = action === "read" && Boolean(m.attachments?.size || m.reference?.messageId);
+  if (attached) {
+    if (m.guild) return say(m, "Inspect backups in a DM with the bot. Backups can contain private data from multiple servers.");
+    try {
+      const source = m.attachments?.size ? m : await m.fetchReference();
+      state = await readDatabaseBackup([...source.attachments.values()]);
+    } catch { return say(m, "Couldn't read that backup. Attach the complete JSON or gzip export in DM (up to 10 parts and 128 MiB uncompressed)."); }
   }
-  try { await m.author.send(dm); }
-  catch { return say(m, "Couldn't send a private message. Enable DMs from this server and try again."); }
-  return say(m, "Sent by DM.");
+  try {
+    if (action === "export") {
+      const files = await databaseAttachments(state);
+      for (let i = 0; i < files.length; i++) {
+        await m.author.send({ content: files.length === 1 ? "Complete bot database backup." :
+          `Database backup part ${i + 1}/${files.length}. Keep all parts together.`, files: [files[i]], allowedMentions: allow });
+      }
+    } else {
+      const guilds = Object.values(state.guilds);
+      const count = (key) => guilds.reduce((sum, g) => sum + Object.keys(g?.[key] ?? {}).length, 0);
+      await m.author.send({ content: [
+        attached ? "Database backup summary" : `Current bot database · ${postgres ? "PostgreSQL" : "JSON file"}`,
+        `Servers: ${guilds.length}`, `XP records: ${count("xp")}`, `Moderation cases: ${count("cases")}`,
+        `AFK records: ${Object.keys(state.afk).length}`, "No database changes made.",
+      ].join("\n"), allowedMentions: allow });
+    }
+  } catch (e) {
+    console.error("[db delivery]", e.code || e.name);
+    return say(m, "Couldn't complete DM delivery. Enable DMs and retry. Any partial export is incomplete.");
+  }
+  if (m.guild) return say(m, "Sent by DM.");
 });
 
 // ---- utility
@@ -3227,6 +3313,7 @@ def("setbotbio", P.ManageGuild, async (m, a, p) => {
 
 // ---- reload (config from disk)
 def("reload", P.Administrator, async (m) => {
+  if (postgres) return err(m, "PostgreSQL is active; reload from a local file is disabled.");
   if (dirty) return err(m, "there are unsaved changes. Wait for the automatic save and try again.");
   try {
     const fresh = JSON.parse(fs.readFileSync(DB_PATH, "utf8"));
@@ -3359,7 +3446,13 @@ async function enforceSafety(m, cfg, mode) {
 }
 
 client.on("messageCreate", async (m) => {
-  if (m.author.bot || !m.guild) return;
+  if (m.author.bot) return;
+  if (!m.guild) {
+    const args = /^,db(?:\s+([\s\S]*))?$/i.exec(m.content.trim());
+    if (args) await cmds.get("db").fn(m, args[1]?.trim().split(/\s+/) ?? [], ",")
+      .catch((e) => { console.error("[db command]", e.code || e.name); return say(m, "Couldn't complete that database operation."); });
+    return;
+  }
   const prefix = db.guilds[m.guild.id]?.prefix ?? ",";
   // if the command message was deleted before we answer, still post the answer in the channel
   const _reply = m.reply.bind(m);
@@ -3676,12 +3769,29 @@ client.on("guildAuditLogEntryCreate", async (entry, guild) => {
 if (require.main === module) {
   process.on("unhandledRejection", (e) => console.error("[unhandledRejection]", e?.message || e));
   process.on("uncaughtException", (e) => console.error("[uncaughtException]", e?.message || e));
-  setInterval(flush, 5000);
-  for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => { flush(); process.exit(0); });
-
-  // Tiny HTTP server so hosts like Render see an open port.
-  require("http").createServer((q, r) => { r.writeHead(200); r.end("ok"); }).listen(process.env.PORT || 3000);
-  client.login(process.env.TOKEN);
+  async function start() {
+    if (process.env.DATABASE_URL) {
+      postgres = await openPostgres(process.env.DATABASE_URL, readFileDb);
+      db = normalizeDb(postgres.data);
+      console.log("[db] PostgreSQL storage active");
+    }
+    const timer = setInterval(flush, 5000);
+    let stopping = false;
+    for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, async () => {
+      if (stopping) return;
+      stopping = true;
+      clearInterval(timer);
+      client.destroy();
+      await dbTail;
+      await flush();
+      const saved = await flush();
+      await postgres?.close();
+      process.exit(saved ? 0 : 1);
+    });
+    require("http").createServer((q, r) => { r.writeHead(200); r.end("ok"); }).listen(process.env.PORT || 3000);
+    await client.login(process.env.TOKEN);
+  }
+  start().catch((e) => { console.error("[startup]", e.code || e.name); process.exit(1); });
 }
 
 module.exports = { client, cmds, G, runAutoBoosters, PAGES, helpMessage, minorCheck, cumulative, levelOf, makeOcr, ocrUrl, runPingOnJoin };
