@@ -3112,6 +3112,19 @@ const roleUsedElsewhere = (sourceId, targetId, role) => Object.entries(db.guilds
   id !== sourceId && (id === targetId && state.booster?.roleId === role ||
     state.booster?.perksGuildId === targetId && state.booster?.perksRoleId === role));
 
+const sharedPerks=(source,target)=> Object.entries(db.guilds).some(([id,g])=>id!==source && g.booster?.perksGuildId===target);
+async function administersPerks(m,pg){
+  if(isBotOwner(m.author.id) || pg.ownerId===m.author.id) return true;
+  try{return !!(await freshBoostMember(pg,m.author.id))?.permissions?.has(P.Administrator);}catch{return false;}
+}
+function usableAccess(source,pg,id){
+  const role=pg?.roles?.cache.get(id);
+  if(!role || !role.editable || role.managed || id===pg.id || pg.id===source || sharedPerks(source,pg.id))return false;
+  const target=db.guilds[pg.id];
+  return ![P.Administrator,P.ManageRoles,P.ManageGuild,P.BanMembers,P.KickMembers,P.ManageWebhooks,P.ManageChannels,P.ModerateMembers].some(p=>role.permissions?.has(p)) &&
+    !Object.values(target?.levelRewards||{}).includes(id) && !target?.immuneRoles?.includes(id) && target?.booster?.roleId!==id;
+}
+const approvedAccess=(source,pg,cfg)=>cfg.accessBinding===pg?.id+":"+cfg.perksRoleId && usableAccess(source,pg,cfg.perksRoleId);
 // Boost logs use a compact member card, as in the server's original boost log.
 async function boostLogImage(member, boosting, detail, perks) {
   const canvas = createCanvas(1920, 520), ctx = canvas.getContext("2d");
@@ -3159,7 +3172,7 @@ async function applyBoost(member, boosting, { notify = true, left = false } = {}
   const perksRole = cfg.perksRoleId, perksId = cfg.perksGuildId;
   if (perksRole) {
     if (!boosting && exempt) detail += ", perks access kept (exempt)";
-    else if (!pg) detail += ", perks server unavailable";
+    else if (!approvedAccess(member.guild.id,pg,cfg)) detail += ", perks configuration needs authorization (booster access)";
     else {
       try {
         const pm = await freshBoostMember(pg, member.id);
@@ -3175,6 +3188,12 @@ async function applyBoost(member, boosting, { notify = true, left = false } = {}
   }
   if (!localOk) detail += " · couldn't update booster role";
   if (!notify) return;
+  const runtime=G(member.guild.id).boosterState ??= {};
+  const events=runtime.notifications ??= {};
+  const transition=boosting ? String(member.premiumSinceTimestamp || Number(member.premiumSince) || "active") : "stopped";
+  if(events[member.id]===transition)return;
+  events[member.id]=transition;save();await durable(); // at-most-once notification across reconnects
+
   const text = tpl(boosting ? cfg.boostMsg : cfg.unboostMsg, member).replaceAll(`<@${member.id}>`, () => member.user?.username || `Member ${member.id}`);
   const log = cfg.logChannel && member.guild.channels.cache.get(cfg.logChannel);
   if (log) {
@@ -3217,7 +3236,7 @@ async function reconcileBoosters(guild, cfg, mode) {
     const sources = [];
     if (cfg.roleId) sources.push({ target: guild, role: cfg.roleId, members: main, count: "role" });
     if (cfg.perksRoleId && (pg?.id !== guild.id || cfg.perksRoleId !== cfg.roleId)) {
-      if (!pg || pg.available === false) r.perksUnavailable = true;
+      if (!approvedAccess(guild.id,pg,cfg) || pg.available === false) r.perksUnavailable = true;
       else {
         try {
           sources.push({ target: pg, role: cfg.perksRoleId, members: pg.id === guild.id ? main : await listBoostMembers(pg, signal), count: "perks" });
@@ -3230,7 +3249,7 @@ async function reconcileBoosters(guild, cfg, mode) {
     const wantsKicks = ["preview","sweep"].includes(mode) || (mode === "auto" && cfg.autoKick);
     if (wantsKicks) {
       const members = sources.find(s => s.count === "perks")?.members;
-      const safe = () => unchanged() && pg && pg.id !== guild.id && pg.available !== false && guild.available !== false &&
+      const safe = () => unchanged() && approvedAccess(guild.id,pg,cfg) && pg.id !== guild.id && pg.available !== false && guild.available !== false &&
         cfg.perksRoleId !== pg.id && pg.roles.cache.get(cfg.perksRoleId)?.editable &&
         pg.members.me?.permissions.has(P.KickMembers) && !Object.entries(db.guilds).some(([id,s]) => id !== guild.id && s.booster?.perksGuildId === pg.id);
       if (!members || !safe()) return { ...r, kicksUnavailable: true };
@@ -3243,6 +3262,7 @@ async function reconcileBoosters(guild, cfg, mode) {
         const fresh = await freshBoostMember(guild,id);
         const dest = await freshBoostMember(pg,id);
         if (!dest) return null;
+        if (Boolean(fresh)!==main.has(id)) throw new Error("membership changed");
         if (!dest.user || dest.partial || !dest.permissions || !pg.ownerId || !guild.ownerId ||
             (fresh && (fresh.partial || !("premiumSince" in fresh))) ||
             original.roles.some(r => !pg.roles.cache.has(r)) || dest._roles?.some(r => !pg.roles.cache.has(r))) throw new Error("uncertain member or role data");
@@ -3258,6 +3278,7 @@ async function reconcileBoosters(guild, cfg, mode) {
           if (ch) await ch.send({content:text, allowedMentions:{parse:[]}}); else console.warn("[booster breaker]",guild.id,text); },
         dry: mode === "preview", graceMs:(cfg.graceHours ?? 24)*3600000, population:members.size, source:guild.id, target:pg.id });
       Object.assign(r,report);
+      if(mode!=="preview"){state.lastSweep=Date.now();save();}
       if (mode !== "auto" || report.blocked) return r;
     }
     for (const { target, role, members, count } of sources) {
@@ -3271,7 +3292,7 @@ async function reconcileBoosters(guild, cfg, mode) {
         const exempt = primary?.roles.some((id) => cfg.exemptRoles.includes(id));
         const holds = row.roles.includes(role);
         const grant = eligible && !holds;
-        const revoke = mode !== "sync" && !eligible && !exempt && holds;
+        const revoke = mode !== "sync" && !eligible && !exempt && !cfg.exemptUsers?.includes(id) && !cfg.perksExemptRoles?.some(r=>row.roles.includes(r)) && holds;
         if (!grant && !revoke) continue;
         if (revoke && roleUsedElsewhere(guild.id, target.id, role)) { r.sharedRole = true; continue; }
         await withBoostMember(guild.id, id, async () => {
@@ -3293,6 +3314,7 @@ async function reconcileBoosters(guild, cfg, mode) {
         });
       }
     }
+    (G(guild.id).boosterState??={}).lastReconcile=Date.now();save();
     return unchanged() ? r : { ...r, changed: true };
   } catch (e) {
     console.error("[booster member scan]", e.code || e.message);
@@ -3348,6 +3370,15 @@ def("booster", P.Administrator, async (m, a, p) => {
     if (!r) return ok(m, `booster automation **enabled**, but i couldn't load the member list — run ${p}booster sync again in a moment`);
     return ok(m, `booster automation **enabled**${r.role ? ` • gave the role to **${plural(r.role, "booster")}**` : ""}${r.perks ? ` • perks for **${plural(r.perks, "member")}**` : ""}${boosterIssues(r)}`);
   }
+  if (sub==="doctor"){
+    const pg=perksGuildOf(m.client,cfg), state=G(m.guild.id).boosterState||{};
+    const perms=g=>g?.members.me?.permissions;
+    const date=n=>n?new Date(n).toISOString():"never";
+    return say(m,["Booster doctor","Guild Members intent requested: "+client.options.intents.has(GatewayIntentBits.GuildMembers),
+      "Main: "+m.guild.id+" · Manage Roles: "+!!perms(m.guild)?.has(P.ManageRoles)+" · booster role: "+(!cfg.roleId?"unset":m.guild.roles.cache.get(cfg.roleId)?.editable?"editable":"missing/unmanageable"),
+      "Perks: "+(pg?.id||"unavailable")+" · Manage Roles: "+!!perms(pg)?.has(P.ManageRoles)+" · Kick Members: "+!!perms(pg)?.has(P.KickMembers),
+      "Dedicated access role authorized: "+approvedAccess(m.guild.id,pg,cfg),"Last reconciliation: "+date(state.lastReconcile),"Last sweep: "+date(state.lastSweep)].join("\n"));
+  }
   if (sub === "grace") {
     const hours = Number(a[1]);
     if (a.length !== 2 || !Number.isInteger(hours) || hours < 1 || hours > 720) return usage(m,p,"booster grace <1–720 hours>");
@@ -3369,7 +3400,7 @@ def("booster", P.Administrator, async (m, a, p) => {
     if (!["on", "off"].includes(setting)) return usage(m, p, "booster autosweep <on|off>");
     if (setting === "on") {
       const perks = perksGuildOf(m.client, cfg);
-      if (!perks || perks.id === m.guild.id || !perks.roles.cache.get(cfg.perksRoleId)?.editable)
+      if (!approvedAccess(m.guild.id,perks,cfg))
         return err(m, "configure a separate perks server and an assignable access role first");
       if (!perks.members.me?.permissions.has(P.KickMembers)) return err(m, "give the bot Kick Members in the perks server first");
     }
@@ -3404,6 +3435,7 @@ def("booster", P.Administrator, async (m, a, p) => {
     const pg = m.client.guilds.cache.get(idOf(a[1]));
     if (!pg) return err(m, "i'm not in that server — invite me there first, then use its id");
     if (pg.id === m.guild.id) return err(m, "choose a separate perks server");
+    if (sharedPerks(m.guild.id,pg.id) || !await administersPerks(m,pg)) return err(m,"choose an unshared perks server you also administer");
     if (cfg.perksGuildId !== pg.id) { cfg.perksGuildId = pg.id; cfg.perksRoleId = null; cfg.autoKick = false; save(); }
     return ok(m, `perks server set to **${pg.name}** — now pick the role with ${p}booster access <role>`);
   }
@@ -3414,7 +3446,9 @@ def("booster", P.Administrator, async (m, a, p) => {
     const q = a.slice(1).join(" ").replace(/^@/, "").trim().toLowerCase();
     const role = pg.roles.cache.get(idOf(a[1])) || pg.roles.cache.find((r) => r.name.toLowerCase() === q);
     if (!role) return err(m, `couldn't find that role in **${pg.name}** (use its id or exact name)`);
-    if (!role.editable || role.id === pg.id) return err(m, "i can't manage that role in the perks server.");
+    if (!await administersPerks(m,pg) || !usableAccess(m.guild.id,pg,role.id)) return err(m,"choose a dedicated, editable access role without admin permissions in a server you administer");
+    cfg.accessBinding=pg.id+":"+role.id;
+    delete (G(m.guild.id).boosterState??={}).pending;
     cfg.perksRoleId = role.id; save();
     const result = cfg.enabled ? await syncBoosters(m.guild, cfg) : null;
     const status = !cfg.enabled ? "" : result ? ` · ${plural(result.perks, "access role")} granted${boosterIssues(result)}`
@@ -3814,12 +3848,12 @@ client.on("guildMemberAdd", async (mem) => {
   try {
     for (const [gid, gd] of Object.entries(db.guilds)) {
       const b = gd.booster;
-      if (!b?.enabled || b.perksGuildId !== mem.guild.id || !b.perksRoleId) continue;
+      if (!b?.enabled || b.perksGuildId !== mem.guild.id || !approvedAccess(gid,mem.guild,b)) continue;
       const main = client.guilds.cache.get(gid);
       if (!main) continue;
       await withBoostMember(gid, mem.id, async () => {
         const hm = await freshBoostMember(main, mem.id);
-        if (G(gid).booster === b && b.enabled && b.perksGuildId === mem.guild.id && b.perksRoleId &&
+        if (G(gid).booster === b && b.enabled && b.perksGuildId === mem.guild.id && approvedAccess(gid,mem.guild,b) &&
             (hm?.premiumSince || (hm && isExempt(hm, b))) && !mem.roles.cache.has(b.perksRoleId)) {
           await mem.roles.add(b.perksRoleId);
         }

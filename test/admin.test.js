@@ -269,11 +269,11 @@ test("a Booster update repairs missing access in a perks-only setup without repe
   const f = fixture();
   const booster = f.members.get(NINA);
   const acts = [];
-  f.cfg.booster = { ...f.cfg.booster, enabled: true, dm: true, perksGuildId: CHAN, perksRoleId: ROLE };
+  f.cfg.booster = { ...f.cfg.booster, enabled: true, dm: true, perksGuildId: CHAN, accessBinding:CHAN+":"+ROLE, perksRoleId: ROLE };
   booster.premiumSince = new Date();
   booster.client = client;
   booster.send = async () => acts.push("dm");
-  client.guilds.cache.set(CHAN, { members: { fetch: async (id) => ({
+  client.guilds.cache.set(CHAN, { id:CHAN,roles:{cache:new Map([[ROLE,{editable:true}]])}, members: { fetch: async (id) => ({
     id, roles: { cache: new Collection(), add: async (role) => acts.push(role) },
   }) } });
   try {
@@ -313,9 +313,9 @@ test("Booster removes perks when a booster leaves and reports the result as a co
   const booster = f.members.get(NINA), sent = [], removals = [];
   const dedicatedPerks = "100000000000000006";
   booster.premiumSince = new Date();
-  f.cfg.booster = { ...f.cfg.booster, enabled: true, perksGuildId: dedicatedPerks, perksRoleId: ROLE, logChannel: CHAN };
+  f.cfg.booster = { ...f.cfg.booster, enabled: true, perksGuildId: dedicatedPerks, accessBinding:dedicatedPerks+":"+ROLE, perksRoleId: ROLE, logChannel: CHAN };
   f.guild.channels.cache.set(CHAN, { send: async (payload) => sent.push(payload) });
-  client.guilds.cache.set(dedicatedPerks, { name: "Perks", members: { fetch: async ({ user, force }) => {
+  client.guilds.cache.set(dedicatedPerks, { id:dedicatedPerks,roles:{cache:new Map([[ROLE,{editable:true}]])}, name: "Perks", members: { fetch: async ({ user, force }) => {
     assert.equal(user, NINA);
     assert.equal(force, true);
     return { roles: { cache: new Collection([[ROLE, {}]]), remove: async (role) => removals.push(role) } };
@@ -371,7 +371,7 @@ test("sweeps check fresh membership and kick only ineligible perk members", asyn
   }
   t.after(() => { client.guilds.cache.delete(f.guild.id); client.guilds.cache.delete(perk.guild.id); });
   perk.guild.roles.cache.set(ROLE, { id: ROLE, editable: true });
-  Object.assign(f.cfg.booster, { enabled: true, perksGuildId: perk.guild.id, perksRoleId: ROLE, exemptRoles: [OTHER] });
+  Object.assign(f.cfg.booster, { enabled: true, perksGuildId: perk.guild.id, accessBinding:perk.guild.id+":"+ROLE, perksRoleId: ROLE, exemptRoles: [OTHER] });
   const { runAutoBoosters } = require("../index");
 
   f.msg.client = service;
@@ -517,4 +517,21 @@ test("periodic reward retry succeeds without chat and replace preserves unrelate
   await require("../index").reconcileRewards(f.guild);
   assert.equal(f.cfg.xp[NINA].rewardRetry,undefined);
   assert.deepEqual([...roles.keys()].sort(),[OTHER,CHAN].sort());
+});
+
+test("perks binding requires destination authority; late booster join restores approved access",async t=>{
+  const f=fixture(),perk=fixture(), b=f.cfg.booster;
+  perk.guild.id="100000000000000098";perk.guild.ownerId=NINA;
+  const pg=perk.guild;client.guilds.cache.set(pg.id,pg);client.guilds.cache.set(f.guild.id,f.guild);
+  t.after(()=>{client.guilds.cache.delete(pg.id);client.guilds.cache.delete(f.guild.id)});
+  f.msg.client=client; pg.members.fetch=async()=>({permissions:{has:()=>false}});
+  await f.run("booster","perks",pg.id);assert.equal(b.perksGuildId,null);
+  pg.ownerId=ALEX;await f.run("booster","perks",pg.id);assert.equal(b.perksGuildId,pg.id);
+  pg.roles.cache.set(ROLE,{id:ROLE,name:"perk",editable:true,managed:true});
+  await f.run("booster","access",ROLE);assert.equal(b.perksRoleId,null);
+  pg.roles.cache.get(ROLE).managed=false;await f.run("booster","access",ROLE);
+  assert.equal(b.accessBinding,pg.id+":"+ROLE);b.enabled=true;
+  f.guild.members.fetch=async()=>({premiumSince:new Date()});
+  const grants=[];await client.listeners("guildMemberAdd")[0]({id:NINA,guild:pg,roles:{cache:new Map(),add:async r=>grants.push(r)}});
+  assert.deepEqual(grants,[ROLE]);
 });
