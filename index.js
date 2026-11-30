@@ -2415,6 +2415,39 @@ async function databaseAttachments(state) {
   ));
 }
 
+// A spreadsheet-friendly index of all XP entries. The JSON file contains the
+// original values; never resolve names through Discord while reading a backup.
+function xpReadCsv(state) {
+  const csvCell = (value) => {
+    let text = String(value ?? "");
+    if (/^[=+@\-\t\r]/.test(text)) text = "'" + text;
+    return `"${text.replace(/"/g, '""')}"`;
+  };
+  const lines = [["guild_id", "user_id", "total_xp", "level", "progress_xp", "next_level_xp", "last_xp_timestamp_ms"].join(",")];
+  for (const [guildId, guild] of Object.entries(state.guilds)) {
+    if (!recordObject(guild.xp)) continue;
+    for (const [userId, record] of Object.entries(guild.xp)) {
+      const total = xpTotal(record?.total);
+      const calculated = total === null ? null : levelOf(total);
+      lines.push([guildId, userId, record?.total, calculated?.level, calculated?.into,
+        calculated ? need(calculated.level) : "", record?.last].map(csvCell).join(","));
+    }
+  }
+  return Buffer.from(lines.join("\r\n") + "\r\n", "utf8");
+}
+
+async function inspectionAttachments(state) {
+  const input = xpReadCsv(state);
+  const compressed = input.length > DB_EXPORT_BYTES ? await zipDb(input) : input;
+  const suffix = input.length > DB_EXPORT_BYTES ? ".csv.gz" : ".csv";
+  const total = Math.ceil(compressed.length / DB_EXPORT_BYTES);
+  const pad = (n) => String(n).padStart(3, "0");
+  return Array.from({ length: total }, (_, i) => new AttachmentBuilder(
+    compressed.subarray(i * DB_EXPORT_BYTES, (i + 1) * DB_EXPORT_BYTES),
+    { name: `xx-db-xp${suffix}${total > 1 ? `.part-${pad(i + 1)}-of-${pad(total)}` : ""}` },
+  ));
+}
+
 let ownerLookup;
 async function databaseOwner(app) {
   if (process.env.BOT_OWNER_ID) return process.env.BOT_OWNER_ID;
@@ -2450,13 +2483,23 @@ def("db", null, async (m, args, prefix) => {
           `Database backup part ${i + 1}/${files.length}. Keep all parts together.`, files: [files[i]], allowedMentions: allow });
       }
     } else {
+      // The files and counts must describe the same point in time even if XP
+      // arrives while compression or DM delivery is in progress.
+      state = structuredClone(state);
       const guilds = Object.values(state.guilds);
       const count = (key) => guilds.reduce((sum, g) => sum + Object.keys(g?.[key] ?? {}).length, 0);
+      const report = await inspectionAttachments(state);
+      // Include the complete data, including fields unknown to the XP report.
+      const json = await databaseAttachments(state);
       await m.author.send({ content: [
         attached ? "Database backup summary" : `Current bot database · ${postgres ? "PostgreSQL" : "JSON file"}`,
         `Servers: ${guilds.length}`, `XP records: ${count("xp")}`, `Moderation cases: ${count("cases")}`,
-        `AFK records: ${Object.keys(state.afk).length}`, "No database changes made.",
+        `AFK records: ${Object.keys(state.afk).length}`,
+        "Next: XP report and complete data. Levels are calculated using this bot's formula. No database changes made.",
       ].join("\n"), allowedMentions: allow });
+      for (const file of [...report, ...json]) {
+        await m.author.send({ content: `Read-only inspection: ${file.name}`, files: [file], allowedMentions: allow });
+      }
     }
   } catch (e) {
     console.error("[db delivery]", e.code || e.name);

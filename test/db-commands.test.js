@@ -46,12 +46,17 @@ test("bot owner gets a complete export and inspection by DM without altering XP,
   assert.equal(f.replies[0].files, undefined);
   await f.run("read");
   assert.match(f.dms[1].content, /AFK records: 2/);
+  const csv = f.dms[2].files[0].attachment.toString();
+  assert.match(csv, new RegExp(`"${guildId}","${owner}","200"`));
+  assert.match(csv, new RegExp(`"${other}","private","1000"`));
+  assert.deepEqual(JSON.parse(f.dms[3].files[0].attachment.toString()).data, state);
 
   exported.data.guilds[guildId].xp = {};
   t.mock.method(global, "fetch", async () => new Response(JSON.stringify(exported)));
   f.message.attachments.set("file", { name: file.name, url: "https://cdn.discordapp.com/attachments/1/2/backup.json" });
   await dispatch({ ...f.message, guild: null, content: ",db read" });
-  assert.match(f.dms[2].content, /XP records: 1/);
+  assert.match(f.dms[4].content, /XP records: 1/);
+  assert.doesNotMatch(f.dms[5].files[0].attachment.toString(), new RegExp(owner));
   assert.equal(G(guildId).xp[owner].total, 200);
   assert.equal(fs.readFileSync(process.env.CONFIG_PATH, "utf8"), original);
 });
@@ -96,6 +101,8 @@ test("large exports are compressed without dropping records and can be read back
   f.message.attachments.set("file", { name: file.name, url: "https://cdn.discordapp.com/attachments/1/2/backup.json.gz" });
   await dispatch({ ...f.message, guild: null, content: ",db read" });
   assert.match(f.dms[1].content, /Servers: 2/);
+  assert.equal(f.dms[3].files[0].name, "xx-db.json.gz");
+  assert.equal(JSON.parse(gunzipSync(f.dms[3].files[0].attachment)).data.guilds[guildId].large, guild.large);
 });
 
 test("looks up application ownership when the gateway has not populated it", async (t) => {
@@ -110,5 +117,41 @@ test("looks up application ownership when the gateway has not populated it", asy
   } } };
   await f.run("read");
   assert.equal(requests, 1);
-  assert.equal(f.dms.length, 1);
+  assert.equal(f.dms.length, 3);
+  assert.match(f.dms[0].content, /Current bot database/);
+});
+
+test("reads every XP entry from a legacy server backup and keeps the live database unchanged", async (t) => {
+  const f = fixture();
+  const xp = Object.fromEntries(Array.from({ length: 2467 }, (_, index) => [
+    String(300000000000000000n + BigInt(index)), { total: index + 100, last: index },
+  ]));
+  const backup = { schemaVersion: 1, guildId, exportedAt: "2026-11-29T05:10:53.660Z", data: {
+    guild: { xp, customField: { preserved: true } }, afk: {},
+  } };
+  t.mock.method(global, "fetch", async () => new Response(JSON.stringify(backup)));
+  f.message.attachments.set("file", { name: "backup.json", url: "https://cdn.discordapp.com/attachments/1/2/backup.json" });
+  await dispatch({ ...f.message, guild: null, content: ",db read" });
+  assert.match(f.dms[0].content, /XP records: 2467/);
+  const rows = f.dms[1].files[0].attachment.toString().trim().split("\r\n");
+  assert.equal(rows.length, 2468);
+  assert.match(rows[1], /"300000000000000000","100","1","0","155","0"/);
+  assert.match(rows.at(-1), /"300000000000002466","2566"/);
+  const full = JSON.parse(f.dms[2].files[0].attachment.toString());
+  assert.deepEqual(full.data.guilds[guildId], backup.data.guild);
+  assert.equal(G(guildId).xp[owner].total, 200);
+  assert.equal(fs.readFileSync(process.env.CONFIG_PATH, "utf8"), original);
+});
+
+test("XP report preserves invalid records and neutralizes spreadsheet formulas", async (t) => {
+  const f = fixture();
+  const backup = { schemaVersion: 2, data: { guilds: {
+    [guildId]: { xp: { "=formula": { total: "not a number", last: 20 } } },
+  }, afk: {} } };
+  t.mock.method(global, "fetch", async () => new Response(JSON.stringify(backup)));
+  f.message.attachments.set("file", { name: "backup.json", url: "https://cdn.discordapp.com/attachments/1/2/backup.json" });
+  await dispatch({ ...f.message, guild: null, content: ",db read" });
+  const csv = f.dms[1].files[0].attachment.toString();
+  assert.match(csv, /"'=formula","not a number","","","","20"/);
+  assert.deepEqual(JSON.parse(f.dms[2].files[0].attachment.toString()).data, backup.data);
 });

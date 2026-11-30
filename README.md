@@ -22,7 +22,13 @@ Use Node.js 22.12 or newer and install FFmpeg so `ffmpeg` is on the process's PA
 
 On Railway, add a PostgreSQL service and set `DATABASE_URL` on the **bot service** to the PostgreSQL service variable (for a service named Postgres: `${{Postgres.DATABASE_URL}}`). Keep one bot replica. PostgreSQL is checked before the bot logs into Discord. On first boot it copies the bot's existing `config.json` (or `CONFIG_PATH`) if available. Once PostgreSQL has bot state, it takes precedence. Keep a copy of any old file and make it available on the first boot if it contains progress you need. Existing unrelated PostgreSQL tables are never imported or modified.
 
-Set `BOT_OWNER_ID` to your Discord user ID if you want to override the Discord application owner (or team owner). The commands are unlisted and work in DM with the comma prefix. `,db export` sends all bot data across all guilds, including AFK entries and extra persisted fields. It compresses large exports and sends numbered parts if needed. `,db read` reports counts for the live database, or reads a backup attached in DM without changing any data. It accepts JSON, gzip and up to 10 numbered parts attached together (128 MiB after decompression). Keep any larger backup parts together and reassemble them in numeric order for offline inspection.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:f451ed2eb97fdd798eb44240e653fe6925feeda901e6137815adf4b150989afd -->
+
+Set `BOT_OWNER_ID` to your Discord user ID if you want to override the Discord application owner (or team owner). The commands are unlisted and work in DM with the comma prefix. `,db export` sends all bot data across all guilds, including AFK entries and extra persisted fields. It compresses large exports and sends numbered parts if needed. `,db read` sends a private summary, an XP spreadsheet with member IDs, totals and calculated levels, and a JSON copy of all fields. It reads the live database or a backup attached in DM without changing any data; the calculated levels use this bot's XP formula. Import the ID columns as text to prevent spreadsheet applications from rounding Discord IDs. It accepts JSON, gzip and up to 10 numbered parts attached together (128 MiB after decompression). Keep any larger backup parts together and reassemble them in numeric order for offline inspection.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 
