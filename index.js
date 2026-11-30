@@ -1081,19 +1081,19 @@ const xpWait = (g, xp, now) => {
 };
 
 // give reward roles up to `level`; with remove=true also take away the ones above it
+const {desiredChanges,nextRetry}=require("./reward-reconcile");
 async function applyRewards(member, g, level, remove = false, above = 0) {
   const entries = Object.entries(g.levelRewards);
   if (!entries.length) return { added: [], failed: false };
   if (!member) return { added: [], failed: true };
   const added = [];
   let failed = false;
-  for (const [lvl, roleId] of entries) {
-    const has = member.roles.cache.has(roleId);
+  for (const {id:roleId,add} of desiredChanges(g.levelRewards,level,member.roles.cache,{replace:g.rewardMode==="replace",remove,above})) {
     try {
-      if (level >= Number(lvl) && Number(lvl) > above && !has) {
-        await member.roles.add(roleId);
-        added.push(roleId);
-      } else if (remove && level < Number(lvl) && has) await member.roles.remove(roleId);
+      const role=member.guild?.roles.cache.get(roleId);
+      if (role?.managed || role?.editable===false || roleId===member.guild?.id) throw Object.assign(new Error(),{code:"ROLE_UNMANAGEABLE"});
+      if(add){await member.roles.add(roleId);added.push(roleId);}
+      else await member.roles.remove(roleId);
     } catch (e) {
       failed = true;
       console.error("[level reward]", roleId, e.code || e.name);
@@ -2074,6 +2074,10 @@ def("levelmessage", P.ManageGuild, async (m, a) => {
 def("levelreward", P.ManageGuild, async (m, a, p) => {
   const g = G(m.guild.id);
   const sub = (a[0] || "list").toLowerCase();
+  if(sub==="mode"){
+    if(!["stack","replace"].includes(a[1])) return usage(m,p,"levelreward mode <stack|replace>");
+    g.rewardMode=a[1]; save(); return ok(m,"Reward mode: "+a[1]);
+  }
   if (sub === "add" || sub === "map") {
     const lvl = sub === "map" ? (/^[1-9]\d*$/.test(a[1] || "") ? Number(a[1]) : NaN) : parseInt(a[1], 10);
     const role = getRole(m, a.slice(2).join(" "));
@@ -3552,10 +3556,43 @@ def("synccategory", P.ManageChannels, async (m) => {
 // ---------------------------------------------------------------------
 //  Events
 // ---------------------------------------------------------------------
+const rewardRuns=new Map();
+async function reconcileRewardMember(guild,id,member,rejoin=false) {
+  return withXpGuild(guild.id,async()=>{
+    const g=G(guild.id), xp=g.xp[id];
+    if(!xp || (!rejoin && xp.retryAt>Date.now()) || !Object.keys(g.levelRewards).length) return;
+    const total=xpTotal(xp.total); if(total===null)return;
+    try {
+      member ??= guild.members.cache.get(id) || await freshBoostMember(guild,id);
+      if(!member || member.user?.bot)return;
+      const {failed}=await applyRewards(member,g,levelOf(total).level,true,rejoin||xp.rewardRetry==="reconcile"?0:xp.syncedRewardLevel||0);
+      if(failed)throw new Error("reward unavailable");
+      if(xp.rewardRetry||xp.retryAt){delete xp.rewardRetry;delete xp.retryAt;delete xp.retryCount;save();}
+    } catch(e){
+      xp.rewardRetry="reconcile";xp.retryAt=nextRetry(xp.retryCount||0,Date.now());xp.retryCount=(xp.retryCount||0)+1;save();
+      if(xp.retryCount===1 && g.modlog) await guild.channels.cache.get(g.modlog)?.send({content:"Level reward pending for "+id+". Check role hierarchy and Manage Roles.",allowedMentions:{parse:[]}}).catch(()=>{});
+    }
+  });
+}
+function reconcileRewards(guild){
+  if(rewardRuns.has(guild.id))return rewardRuns.get(guild.id);
+  const g=G(guild.id);if(!Object.keys(g.levelRewards).length)return Promise.resolve();
+  const job=(async()=>{
+    const ids=Object.keys(g.xp);
+    for(let i=0;i<ids.length;i++){
+      await reconcileRewardMember(guild,ids[i]);
+      if(i%25===24)await new Promise(r=>setTimeout(r,250));
+    }
+  })().finally(()=>rewardRuns.delete(guild.id));
+  rewardRuns.set(guild.id,job);return job;
+}
+const rewardTick=()=>Promise.allSettled([...client.guilds.cache.values()].filter(g=>g.available!==false).map(reconcileRewards));
+client.on("roleUpdate",(_,role)=>{if(role.guild)reconcileRewards(role.guild).catch(()=>{});});
+client.on("roleDelete",role=>{if(role.guild)reconcileRewards(role.guild).catch(()=>{});});
 client.once(Events.ClientReady, () => {
   console.log(`logged in as ${client.user.tag}`);
   const tick = () => runAutoBoosters().catch((e) => console.error("[booster autosweep]", e.code || e.name));
-  tick();
+  tick(); rewardTick(); setInterval(rewardTick,300000).unref();
   setInterval(tick, BOOSTER_INTERVAL_MS).unref();
 });
 
@@ -3770,6 +3807,7 @@ client.on("guildMemberRemove", async (member) => {
   if (member.premiumSince) await queueBoost(member, false, { left: true });
 });
 client.on("guildMemberAdd", async (mem) => {
+  await reconcileRewardMember(mem.guild,mem.id,mem,true);
   const cfg = pjCfg(mem.guild.id);
   if (cfg.enabled && cfg.channelIds.length) runPingOnJoin(mem, cfg).catch((e) => console.error("[pingonjoin]", e.message));
   // joined a perks server: give the access role if they boost the main server
@@ -4002,4 +4040,4 @@ if (require.main === module) {
   start().catch((e) => { console.error("[startup]", e.code || e.name); process.exit(1); });
 }
 
-module.exports = { client, cmds, G, runAutoBoosters, PAGES, helpMessage, minorCheck, cumulative, levelOf, makeOcr, ocrUrl, runPingOnJoin };
+module.exports = { client, cmds, G, reconcileRewards, runAutoBoosters, PAGES, helpMessage, minorCheck, cumulative, levelOf, makeOcr, ocrUrl, runPingOnJoin };

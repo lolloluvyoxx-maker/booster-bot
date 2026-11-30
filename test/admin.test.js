@@ -508,3 +508,13 @@ test("100 concurrent chat handlers produce one award inside cooldown", async ()=
   const xp=f.cfg.xp[ALEX];assert.ok(xp.total>=15 && xp.total<=25);
   assert.equal(JSON.parse(fs.readFileSync(process.env.CONFIG_PATH)).guilds[f.guild.id].xp[ALEX].total,xp.total);
 });
+
+test("periodic reward retry succeeds without chat and replace preserves unrelated roles",async()=>{
+  const f=fixture(), member=f.members.get(NINA);
+  Object.assign(f.cfg,{levelRewards:{1:ROLE,2:CHAN},rewardMode:"replace",xp:{[NINA]:{total:cumulative(2),rewardRetry:"reconcile"}}});
+  const roles=member.roles.cache; roles.set(ROLE,{});roles.set(OTHER,{});
+  member.roles.add=async id=>roles.set(id,{});member.roles.remove=async id=>roles.delete(id);
+  await require("../index").reconcileRewards(f.guild);
+  assert.equal(f.cfg.xp[NINA].rewardRetry,undefined);
+  assert.deepEqual([...roles.keys()].sort(),[OTHER,CHAN].sort());
+});
