@@ -31,7 +31,7 @@ const { gzip, gunzip } = require("node:zlib");
 const { promisify } = require("node:util");
 const { listBoostMembers, freshBoostMember } = require("./booster-sync");
 
-const PINK = 0xff2d8a;
+
 
 // ---------------------------------------------------------------------
 //  Storage
@@ -121,7 +121,7 @@ const DEFAULTS = () => ({
   sticky: {},
   antiminor: { enabled: false, channels: [], mediaChannels: [], logChannel: null, modRole: null },
   booster: {
-    enabled: false, autoSweep: true, roleId: null, dm: false, logChannel: null, exemptRoles: [],
+    enabled: false, autoSweep: true, autoKick: false, roleId: null, dm: false, logChannel: null, exemptRoles: [],
     perksGuildId: null, perksRoleId: null,
     boostMsg: "thanks for boosting **{server}**, {user}!", unboostMsg: "{user} stopped boosting **{server}**",
   },
@@ -486,7 +486,7 @@ async function renderCard(o) {
       const lines = wrap(b.quote, R - L - 90, 4, 36), bh = lines.length * 52 + 44;
       placed.push({ b, y, lines }); endY = y + 34 + bh - 26; y += 34 + bh + 65;
     } else if (b.label !== undefined) {
-      const lines = wrap(b.value, R - L, 3, 40);
+      const lines = wrap(b.value, R - L, b.maxLines ?? 3, 40);
       placed.push({ b, y, lines }); endY = y + 49 + (lines.length - 1) * 56; y += 91 + 49 + (lines.length - 1) * 56;
     } else if (b.row) {
       placed.push({ b, y }); endY = y; y += 100;
@@ -916,7 +916,6 @@ const client = new Client({
 // ---------------------------------------------------------------------
 //  Helpers
 // ---------------------------------------------------------------------
-const embed = (desc) => ({ color: PINK, description: desc });
 const usage = (m, p, u) => m.reply({
   content: `\`${p}${u}\`\n${CMD_DESC[u.split(" ")[0]] || ""}`.trim(),
   allowedMentions: { parse: [], repliedUser: false },
@@ -989,11 +988,10 @@ async function record(m, type, user, reason, dur) {
   save();
   if (g.modlog) {
     const ch = m.guild.channels.cache.get(g.modlog);
-    ch?.send({ embeds: [{ color: PINK, title: `case #${id} • ${type}`, fields: [
-      { name: "user", value: `${user} (${user.id})`, inline: true },
-      { name: "moderator", value: `${m.author}`, inline: true },
-      { name: "reason", value: (dur ? `${dur} — ` : "") + reason.slice(0, 1000) },
-    ], timestamp: new Date().toISOString() }] }).catch(() => {});
+    ch?.send({ content: [
+      `**Case #${id} · ${type}**`, `Member: <@${user.id}> (${user.id})`,
+      `Moderator: <@${m.author.id}>`, `Reason: ${dur ? `${dur} — ` : ""}${reason.slice(0, 1500)}`,
+    ].join("\n"), flags: 4, allowedMentions: { parse: [] } }).catch(() => {});
   }
   return id;
 }
@@ -1001,34 +999,30 @@ async function dmUser(m, user, verb, reason) {
   if (!G(m.guild.id).dmOnAction || typeof user.send !== "function") return;
   // wait (max 1.5s) so the DM lands before a ban/kick removes the mutual server
   await Promise.race([
-    user.send({ embeds: [embed(`you were **${verb}** in **${m.guild.name}**\nreason: ${reason}`)] }).catch(() => {}),
+    user.send({ content: `You were **${verb}** in **${m.guild.name}**.\nReason: ${reason}`.slice(0, 2000),
+      flags: 4, allowedMentions: { parse: [] } }).catch(() => {}),
     new Promise((r) => setTimeout(r, 1500)),
   ]);
 }
 async function dmWarning(m, user, id, reason, count) {
   if (!G(m.guild.id).dmOnAction || typeof user.send !== "function") return;
   const server = m.guild.name;
-  const notice = {
-    color: 0xf7c948, title: "⚠️ Formal warning",
-    author: { name: server },
-    description: `**Reason**\n${reason}\n\nIf you have questions about this warning, contact the server's moderation team.`,
-    footer: { text: `Case #${id} • ${count} warning${count === 1 ? "" : "s"} on this server` },
-    timestamp: new Date().toISOString(),
-  };
-  const payload = { embeds: [notice], allowedMentions: { parse: [] } };
+  const warningCount = `${count} warning${count === 1 ? "" : "s"} on this server`;
   try {
     const banner = await renderCard({
       eyebrow: "XX • Moderation", title: "Formal warning", subtitle: server,
-      badge: `CASE #${id}`, tone: "bad", blocks: [{ label: "Issued by", value: m.author.username }],
-      footL: "Server notice", footR: server,
+      badge: `CASE #${id}`, tone: "bad", blocks: [
+        { label: "Reason", value: reason, maxLines: 32 },
+        { label: "Issued by", value: m.author.username },
+        { text: "Questions? Contact the server's moderation team." },
+      ],
+      footL: warningCount, footR: server,
     });
-    return await user.send({ ...payload,
-      embeds: [{ ...notice, image: { url: "attachment://warning.png" } }],
-      files: [new AttachmentBuilder(banner, { name: "warning.png" })],
-    });
+    return await user.send({ files: [new AttachmentBuilder(banner, { name: "warning.png" })], allowedMentions: { parse: [] } });
   } catch (e) {
-    if (e.code === 50007) return; // the recipient has DMs closed
-    await user.send(payload).catch(() => {});
+    if (e.code === 50007) return;
+    await user.send({ content: `**Formal warning · ${server}**\nCase #${id} · ${warningCount}\nReason: ${reason}`.slice(0, 2000),
+      flags: 4, allowedMentions: { parse: [] } }).catch(() => {});
   }
 }
 function reasonOf(m, args, from) {
@@ -1816,7 +1810,7 @@ def(["modconfig", "modset", "modsetup"], P.ManageGuild, async (m, a, p) => {
     if ((a[1] || "").toLowerCase() === "off") { g.modlog = null; save(); return ok(m, "mod log disabled"); }
     const ch = getChannel(m, a[1]);
     if (!ch) return usage(m, p, "modconfig log <#channel|off>");
-    const bad = checkChannel(m, ch, ["ViewChannel", "SendMessages", "EmbedLinks"]);
+    const bad = checkChannel(m, ch, ["ViewChannel", "SendMessages"]);
     if (bad) return err(m, bad);
     g.modlog = ch.id; save(); return ok(m, `mod log → ${ch}`);
   }
@@ -2314,13 +2308,6 @@ def("antiminor", P.Administrator, async (m, a, p) => {
     cfg.enabled = true; save();
     return ok(m, cfg.channels.length || cfg.mediaChannels.length ? "anti-minor **enabled**" : `anti-minor **enabled** — no channels yet, add one with ${p}antiminor watch #channel`);
   }
-  if (sub === "autosweep") {
-    const setting = (a[1] || "").toLowerCase();
-    if (!setting) return say(m, `Automatic Booster reconciliation is **${cfg.autoSweep ? "on" : "off"}** (every 15 minutes when Booster is enabled).`);
-    if (!["on", "off"].includes(setting)) return usage(m, p, "booster autosweep <on|off>");
-    cfg.autoSweep = setting === "on"; save();
-    return ok(m, `automatic Booster reconciliation **${cfg.autoSweep ? "enabled" : "disabled"}**`);
-  }
   if (sub === "disable") { cfg.enabled = false; save(); return ok(m, "anti-minor **disabled**"); }
   if (sub === "watch" || sub === "attach") {
     const key = sub === "watch" ? "channels" : "mediaChannels";
@@ -2339,7 +2326,7 @@ def("antiminor", P.Administrator, async (m, a, p) => {
     if ((a[1] || "").toLowerCase() === "off") { cfg.logChannel = null; save(); return ok(m, "log channel removed"); }
     const ch = getChannel(m, a[1]);
     if (!ch) return usage(m, p, "antiminor log <#channel|off>");
-    const bad = checkChannel(m, ch, ["ViewChannel", "SendMessages", "EmbedLinks"]);
+    const bad = checkChannel(m, ch, ["ViewChannel", "SendMessages"]);
     if (bad) return err(m, bad);
     cfg.logChannel = ch.id; save(); return ok(m, `detections will be logged in ${ch}`);
   }
@@ -2530,25 +2517,32 @@ def(["avatar", "av"], null, async (m, a) => {
   const url = (ext) => user.displayAvatarURL({ extension: ext, size: 1024, forceStatic: true });
   const link = (label, ext) => new ButtonBuilder().setLabel(label).setStyle(ButtonStyle.Link).setURL(url(ext));
   const row = new ActionRowBuilder().addComponents(...(user.avatar ? [link("PNG", "png"), link("JPG", "jpg"), link("WEBP", "webp")] : [link("PNG", "png")]));
-  m.reply({ embeds: [{ color: 0xffffff, title: `${user.username}'s avatar`, image: { url: user.displayAvatarURL({ size: 1024 }) } }], components: [row], allowedMentions: { repliedUser: false } }).catch(() => {});
+  const image = await discordAttachment(url("png")).catch(() => null);
+  return m.reply({ content: `${user.username}'s avatar`, components: [row], flags: 4,
+    ...(image ? { files: [new AttachmentBuilder(image, { name: "avatar.png" })] } : {}),
+    allowedMentions: { parse: [], repliedUser: false } }).catch(() => {});
 });
+function replySnipe(m, name, body, at, suffix = "") {
+  return m.reply({ content: `**${name}** · <t:${Math.floor(at / 1000)}:R>${suffix}\n${body}`.slice(0, 2000),
+    flags: 4, allowedMentions: { parse: [], repliedUser: false } }).catch(() => {});
+}
 def(["snipe", "s"], null, async (m, a) => {
   const n = Math.max(parseInt(a[0], 10) || 1, 1);
   const s = snipes.del.get(m.channel.id)?.[n - 1];
   if (!s) return say(m, "nothing to snipe");
-  m.reply({ embeds: [{ color: PINK, author: { name: s.author, icon_url: s.avatar }, description: s.content, timestamp: new Date(s.at).toISOString() }], allowedMentions: { repliedUser: false } }).catch(() => {});
+  return replySnipe(m, s.author, s.content, s.at);
 });
 def(["reactionsnipe", "rsnipe", "rs"], null, async (m, a) => {
   const n = Math.max(parseInt(a[0], 10) || 1, 1);
   const s = snipes.react.get(m.channel.id)?.[n - 1];
   if (!s) return say(m, "nothing to snipe");
-  m.reply({ embeds: [{ color: PINK, author: { name: `removed by ${s.user}`, icon_url: s.avatar }, description: `${s.emoji} removed from a [message](${s.url})`, timestamp: new Date(s.at).toISOString() }], allowedMentions: { repliedUser: false } }).catch(() => {});
+  return replySnipe(m, s.user, `${s.emoji} removed from [a message](${s.url})`, s.at);
 });
 def(["editsnipe", "esnipe", "es"], null, async (m, a) => {
   const n = Math.max(parseInt(a[0], 10) || 1, 1);
   const s = snipes.edit.get(m.channel.id)?.[n - 1];
   if (!s) return say(m, "nothing to snipe");
-  m.reply({ embeds: [{ color: PINK, author: { name: s.author, icon_url: s.avatar }, description: s.before, footer: { text: `original text • ${n}/${snipes.edit.get(m.channel.id).length}` }, timestamp: new Date(s.at).toISOString() }], allowedMentions: { repliedUser: false } }).catch(() => {});
+  return replySnipe(m, s.author, s.before, s.at, ` · original text ${n}/${snipes.edit.get(m.channel.id).length}`);
 });
 def(["clearsnipes", "cs"], P.ManageMessages, async (m) => {
   for (const map of Object.values(snipes)) map.delete(m.channel.id);
@@ -3180,9 +3174,9 @@ const queueBoost = (member, boosting, options) => withBoostMember(member.guild.i
 const boosterJobs = new Set();
 const BOOSTER_INTERVAL_MS = 15 * 60_000;
 async function reconcileBoosters(guild, cfg, mode) {
-  if (boosterJobs.has(guild.id)) return { busy: true, role: 0, perks: 0, removed: 0, failures: 0 };
+  if (boosterJobs.has(guild.id)) return { busy: true, role: 0, perks: 0, removed: 0, kicked: 0, failures: 0 };
   boosterJobs.add(guild.id);
-  const r = { role: 0, perks: 0, removed: 0, failures: 0 };
+  const r = { role: 0, perks: 0, removed: 0, kicked: 0, failures: 0 };
   const snapshot = JSON.stringify(cfg);
   const unchanged = () => G(guild.id).booster === cfg && JSON.stringify(cfg) === snapshot;
   try {
@@ -3203,17 +3197,26 @@ async function reconcileBoosters(guild, cfg, mode) {
         }
       }
     }
+    const wantsKicks = mode === "sweep" || (mode === "auto" && cfg.autoKick);
+    const sharedGuild = () => Object.entries(db.guilds).some(([id, state]) =>
+      id !== guild.id && state.booster?.perksGuildId === pg?.id);
+    if (wantsKicks && !sources.some(({ count }) => count === "perks")) r.kicksUnavailable = true;
     for (const { target, role, members, count } of sources) {
       if (!target.roles.cache.get(role)?.editable || target.id === role) { r.rolesUnavailable = true; continue; }
+      const kicks = wantsKicks && count === "perks";
+      const canKick = () => target.id !== guild.id && target.members.me?.permissions.has(P.KickMembers) && !sharedGuild();
+      if (kicks && !canKick()) r.kicksUnavailable = true;
       for (const [id, row] of members) {
         if (!unchanged()) return { ...r, changed: true };
+        if (row.user.bot) continue;
         const primary = main.get(id);
         const eligible = Boolean(primary?.premium_since);
         const exempt = primary?.roles.some((id) => cfg.exemptRoles.includes(id));
         const holds = row.roles.includes(role);
-        const grant = mode !== "sweep" && eligible && !holds;
-        const revoke = mode !== "sync" && !eligible && !exempt && holds;
-        if (!grant && !revoke) continue;
+        const grant = (mode !== "sweep" || kicks) && eligible && !holds;
+        const kick = kicks && canKick() && !eligible && !exempt && id !== target.ownerId && !isBotOwner(id);
+        const revoke = !kicks && mode !== "sync" && !eligible && !exempt && holds;
+        if (!grant && !revoke && !kick) continue;
         if (revoke && roleUsedElsewhere(guild.id, target.id, role)) { r.sharedRole = true; continue; }
         await withBoostMember(guild.id, id, async () => {
           try {
@@ -3221,7 +3224,15 @@ async function reconcileBoosters(guild, cfg, mode) {
             const dest = target.id === guild.id ? fresh : await freshBoostMember(target, id);
             if (!dest || !unchanged()) return;
             const boosting = Boolean(fresh?.premiumSince);
-            if (grant && boosting && !dest.roles.cache.has(role)) { await dest.roles.add(role); r[count]++; }
+            if ((grant || kick) && boosting && !dest.roles.cache.has(role)) {
+              await dest.roles.add(role);
+              r[count]++;
+            }
+            if (kick && !boosting && !(fresh && isExempt(fresh, cfg)) && !dest.user?.bot &&
+                !dest.permissions?.has(P.Administrator) && id !== target.ownerId && !isBotOwner(id) && canKick()) {
+              if (dest.kickable) { await dest.kick("Booster sweep: no active boost on the main server"); r.kicked++; }
+              else r.kickBlocked = (r.kickBlocked || 0) + 1;
+            }
             if (revoke && !boosting && !(fresh && isExempt(fresh, cfg)) && dest.roles.cache.has(role) &&
                 !roleUsedElsewhere(guild.id, target.id, role)) { await dest.roles.remove(role); r.removed++; }
           } catch (e) {
@@ -3263,8 +3274,10 @@ const boosterIssues = (res) => [
   res.changed ? "Booster settings changed during the scan; run it again" : "",
   res.rolesUnavailable ? "one or more configured roles are missing or above the bot" : "",
   res.sharedRole ? "a role is shared by multiple Booster setups; skipped removal" : "",
+  res.kicksUnavailable ? "kicks require a separate, unshared perks server, an access role and Kick Members permission" : "",
+  res.kickBlocked ? `${res.kickBlocked} members could not be kicked; check role hierarchy` : "",
   res.perksUnavailable ? "couldn't load members in the perks server" : "",
-  res.failures ? `${res.failures} role changes failed; check role order and permissions` : "",
+  res.failures ? `${res.failures} member updates failed; check role order and permissions` : "",
 ].filter(Boolean).map((line) => `\n⚠ ${line}`).join("");
 const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
 
@@ -3283,6 +3296,21 @@ def("booster", P.Administrator, async (m, a, p) => {
     const r = await syncBoosters(m.guild, cfg);
     if (!r) return ok(m, `booster automation **enabled**, but i couldn't load the member list — run ${p}booster sync again in a moment`);
     return ok(m, `booster automation **enabled**${r.role ? ` • gave the role to **${plural(r.role, "booster")}**` : ""}${r.perks ? ` • perks for **${plural(r.perks, "member")}**` : ""}${boosterIssues(r)}`);
+  }
+  if (sub === "autosweep") {
+    const setting = (a[1] || "").toLowerCase();
+    if (!setting) return say(m, cfg.autoKick && cfg.autoSweep
+      ? "Automatic kicks are on. They run every 15 minutes while Booster is enabled."
+      : "Automatic kicks are off. Use booster autosweep on to enable them.");
+    if (!["on", "off"].includes(setting)) return usage(m, p, "booster autosweep <on|off>");
+    if (setting === "on") {
+      const perks = perksGuildOf(m.client, cfg);
+      if (!perks || perks.id === m.guild.id || !perks.roles.cache.get(cfg.perksRoleId)?.editable)
+        return err(m, "configure a separate perks server and an assignable access role first");
+      if (!perks.members.me?.permissions.has(P.KickMembers)) return err(m, "give the bot Kick Members in the perks server first");
+    }
+    cfg.autoSweep = cfg.autoKick = setting === "on"; save();
+    return ok(m, cfg.autoKick ? "automatic perks kicks enabled (every 15 minutes while Booster is enabled)" : "automatic sweep disabled");
   }
   if (sub === "disable") { cfg.enabled = false; save(); return ok(m, "booster perks **disabled**"); }
   if (sub === "role") {
@@ -3308,10 +3336,11 @@ def("booster", P.Administrator, async (m, a, p) => {
     save(); return ok(m, `${sub === "boostmsg" ? "boost" : "unboost"} message set: ${cfg[key]}`);
   }
   if (sub === "perks") {
-    if (off(a[1])) { cfg.perksGuildId = null; cfg.perksRoleId = null; save(); return ok(m, "perks server removed"); }
+    if (off(a[1])) { cfg.perksGuildId = null; cfg.perksRoleId = null; cfg.autoKick = false; save(); return ok(m, "perks server removed"); }
     const pg = m.client.guilds.cache.get(idOf(a[1]));
     if (!pg) return err(m, "i'm not in that server — invite me there first, then use its id");
-    if (cfg.perksGuildId !== pg.id) { cfg.perksGuildId = pg.id; cfg.perksRoleId = null; save(); }
+    if (pg.id === m.guild.id) return err(m, "choose a separate perks server");
+    if (cfg.perksGuildId !== pg.id) { cfg.perksGuildId = pg.id; cfg.perksRoleId = null; cfg.autoKick = false; save(); }
     return ok(m, `perks server set to **${pg.name}** — now pick the role with ${p}booster access <role>`);
   }
   if (sub === "access") {
@@ -3354,7 +3383,7 @@ def("booster", P.Administrator, async (m, a, p) => {
     typing(m);
     const r = await sweepBoosters(m.guild, cfg);
     if (!r) return err(m, "couldn't load the member list (the server is big or discord is slow) — try again in a moment");
-    return ok(m, `removed **${plural(r.removed, "perk role")}** from members who aren't boosting${boosterIssues(r)}`);
+    return ok(m, `kicked **${plural(r.kicked, "member")}** from the perks server • restored **${plural(r.perks, "access role")}** • removed **${plural(r.removed, "obsolete role")}**${boosterIssues(r)}`);
   }
   if (sub !== "status") return usage(m, p, U);
 
@@ -3362,13 +3391,13 @@ def("booster", P.Administrator, async (m, a, p) => {
   const configured = !!(cfg.roleId || cfg.perksGuildId || cfg.logChannel);
   return sendCard(m, { eyebrow: "Booster settings", ...stateOf(cfg.enabled, configured),
     footL: p + "booster", footR: `${m.guild.premiumSubscriptionCount ?? 0} boosting`, fields: [
-    ["Automatic sweep", cfg.autoSweep ? "every 15 minutes while enabled" : "off"],
+    ["Automatic sweep", cfg.autoSweep ? (cfg.autoKick ? "kicks every 15 minutes" : "roles only · kicks off") : "off"],
     ["Booster role (here)", cfg.roleId ? roleLabel(m, cfg.roleId) : "not set"],
     ["Boost DM", cfg.dm ? "on" : "off"],
     ["Perks server", cfg.perksGuildId ? pg?.name ?? "unknown server" : "not set"],
     ["Perks access role", cfg.perksRoleId ? "@" + (pg?.roles.cache.get(cfg.perksRoleId)?.name ?? "unknown role") : "not set"],
     ["Booster log", cfg.logChannel ? chLabel(m, cfg.logChannel) : "not set"],
-    ["Exempt roles (perks)", cfg.exemptRoles.length ? cfg.exemptRoles.map((r) => roleLabel(m, r)).join(", ") : "none"],
+    ["Exempt roles (main server)", cfg.exemptRoles.length ? cfg.exemptRoles.map((r) => roleLabel(m, r)).join(", ") : "none"],
   ] });
 });
 
@@ -3488,16 +3517,14 @@ async function logMinor(m, am, why, kind, removal) {
       footL: `#${m.channel.name}`, footR: m.guild.name,
     });
   } catch (e) { console.error("[antiminor card]", e.message); }
-  const payload = buf ? { ...base, files: [new AttachmentBuilder(buf, { name: "minor.png" })] } : {
-    ...base, embeds: [{ color: PINK, title: "🚨 minor detected", author: { name: m.author.username, icon_url: m.author.displayAvatarURL?.() },
-      description: `\`\`\`${m.content.slice(0, 800).replace(/`/g, "'")}\`\`\``,
-      fields: [{ name: "reason", value: why, inline: true }, { name: "user", value: `\`${m.author.id}\``, inline: true }, { name: "channel", value: `${m.channel}`, inline: true }] }],
-  };
-  try { await log.send(payload); }
+  const fallback = { ...base, flags: 4, content: [base.content,
+    `Detection: <@${m.author.id}> · ${reason} in <#${m.channel.id}>\n\`\`\`${m.content.slice(0, 300).replace(/`/g, "'")}\`\`\``,
+  ].filter(Boolean).join("\n") };
+  try { await log.send(buf ? { ...base, files: [new AttachmentBuilder(buf, { name: "minor.png" })] } : fallback); }
   catch (e) {
-    if (![50013, 40005].includes(e.code)) return console.error("[antiminor log]", e.code || e.name);
-    await log.send({ ...base, content: [base.content, `Detection: <@${m.author.id}> · ${reason} in <#${m.channel.id}>\n\`\`\`${m.content.slice(0, 300).replace(/`/g, "'")}\`\`\``].filter(Boolean).join("\n") })
-      .catch((error) => console.error("[antiminor log]", error.code || error.name));
+    if (buf && [50013, 40005].includes(e.code)) {
+      await log.send(fallback).catch((error) => console.error("[antiminor log]", error.code || error.name));
+    } else console.error("[antiminor log]", e.code || e.name);
   }
 }
 
@@ -3765,7 +3792,6 @@ client.on("interactionCreate", async (i) => {
       };
       try {
         await i.deferUpdate();
-        const base = i.message.embeds[0]?.data;   // undefined -> image card: the card stays, only the text above it changes
         const when = new Date().toLocaleString("en-US");
         const NOPING = { parse: [] };
         if (act === "ban") {
@@ -3786,12 +3812,12 @@ client.on("interactionCreate", async (i) => {
           const content = done ? `🔨 <@${uid}> banned by <@${i.user.id}> • ${when}`
             : already ? `🔨 <@${uid}> was already banned • ${when}`
             : `⚠️ ban failed for <@${uid}> — check my role hierarchy • ${when}`;
-          return await i.editReply({ content, allowedMentions: NOPING, components: [], ...(base ? { embeds: [{ ...base, footer: { text: done ? `banned by ${i.user.username}` : already ? "already banned" : "ban failed" } }] } : {}) });
+          return await i.editReply({ content, allowedMentions: NOPING, components: [] });
         }
         settle();
         // "🟢 ignored by @mod • 8/18/2026, 12:55:25 AM"
         const content = `🟢 ignored by <@${i.user.id}> • ${when}`;
-        return await i.editReply({ content, allowedMentions: NOPING, components: [], ...(base ? { embeds: [{ ...base, color: 0x808080, footer: { text: `ignored by ${i.user.username}` } }] } : {}) });
+        return await i.editReply({ content, allowedMentions: NOPING, components: [] });
       } finally { for (const key of lock) pendingSafety.delete(key); }
     }
   } catch (e) {

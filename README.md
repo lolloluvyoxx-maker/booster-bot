@@ -89,7 +89,15 @@ Re-running the sync never reduces XP. Deleted announcements, levels that were ne
 
 To use a second server for perks, invite the bot there, then run `,booster perks <server ID>` and `,booster access <role ID>` from the main server. Use a role dedicated to this Booster setup. The bot needs **Manage Roles** and a higher role than each role it manages, in both servers. Enable **Server Members Intent**. Boosters must join the perks server before the bot can grant its role.
 
-With Booster enabled, the bot checks roles at startup and every 15 minutes, restoring missing roles for active boosters and removing stale roles while respecting exemptions. Use `,booster autosweep off` to disable this periodic check. Manual `,booster sync` grants missing roles; `,booster sweep` removes stale roles. If the source member scan fails, the sweep does not remove any roles.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:484bba6669c87b4a7523e985a9dee0a35dba9ec8ff7072fd0633fc95f23fc147 -->
+
+Manual `,booster sync` grants missing roles. With a separate perks server and a manageable access role configured, `,booster sweep` restores missing access for active boosters and kicks ineligible members from the perks server, even if they never held the access role. Bots, the bot owner, the perks server owner, perks server administrators, and members with a configured exempt role in the main server are protected. The bot needs **Kick Members** in the perks server and a role above the members it can kick. The sweep does not kick if a member scan fails, and it checks each candidate again before kicking. A perks server shared by multiple Booster configurations is not eligible for kicks.
+
+Existing installations continue periodic role reconciliation until explicitly opting in to kicks with `,booster autosweep on`. Once enabled, automatic kicks run at startup and every 15 minutes while Booster is enabled. Use `,booster autosweep off` to stop the periodic job.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Run `,levelling status [@member]` to see whether chat XP is enabled, the current XP, and how long remains before the next eligible message. Run `,levelling on` to enable XP after an import if it is off. Ordinary messages grant 15–25 XP once per member per cooldown: 60 seconds by default, adjustable with `,levelling cooldown <5–300>`. Enable **Message Content Intent** for message processing. The bot needs **Manage Roles** and a higher role than the reward to give a level reward.
 

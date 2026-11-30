@@ -321,13 +321,16 @@ test("Booster removes perks when a booster leaves and reports the result as a co
   } finally { client.guilds.cache.delete(dedicatedPerks); }
 });
 
-test("auto sweep repairs missing perks and removes stale access after checking fresh membership", async (t) => {
-  const f = fixture(), perk = fixture(), grants = [], revokes = [];
+test("sweeps check fresh membership and kick only ineligible perk members", async (t) => {
+  const f = fixture(), perk = fixture(), grants = [], revokes = [], kicks = [];
   const absent = "100000000000000010", changed = "100000000000000011", exempt = "100000000000000012";
   const boost = "2026-11-01T00:00:00.000Z";
   const makeRow = (id, roles, premium_since = null) => ({ user: { id }, roles, premium_since });
   const mainRows = [makeRow(ALEX, [], boost), makeRow(NINA, []), makeRow(changed, []), makeRow(exempt, [OTHER])];
-  const perkRows = [makeRow(ALEX, []), makeRow(NINA, [ROLE]), makeRow(absent, [ROLE]), makeRow(changed, [ROLE]), makeRow(exempt, [ROLE])];
+  const perkRows = [makeRow(ALEX, []), makeRow(NINA, [ROLE]), makeRow(absent, []), makeRow(changed, [ROLE]), makeRow(exempt, [ROLE])];
+  const staff = "100000000000000013", bot = "100000000000000014";
+  perkRows.push(makeRow(staff, []), { ...makeRow(bot, []), user: { id: bot, bot: true } });
+  perk.guild.members.me = { permissions: { has: (permission) => permission === P.KickMembers } };
   let readError = false;
   const calls = [];
   const byGuild = new Map([[f.guild.id, mainRows], [perk.guild.id, perkRows]]);
@@ -353,7 +356,9 @@ test("auto sweep repairs missing perks and removes stale access after checking f
       const row = rows.find(({ user: u }) => u.id === user);
       if (!row) throw Object.assign(new Error("unknown member"), { code: 10007 });
       if (guild === f.guild && user === absent) assert.fail("departed member unexpectedly found");
-      return { premiumSince: user === changed || row.premium_since, roles: buildRoles(row) };
+      return { premiumSince: user === changed || row.premium_since, roles: buildRoles(row), user: row.user,
+        permissions: { has: (permission) => user === staff && permission === P.Administrator },
+        kickable: guild === perk.guild, kick: async () => { kicks.push(user); rows.splice(rows.indexOf(row), 1); } };
     };
     client.guilds.cache.set(guild.id, guild);
   }
@@ -362,6 +367,9 @@ test("auto sweep repairs missing perks and removes stale access after checking f
   Object.assign(f.cfg.booster, { enabled: true, perksGuildId: perk.guild.id, perksRoleId: ROLE, exemptRoles: [OTHER] });
   const { runAutoBoosters } = require("../index");
 
+  f.msg.client = service;
+  await f.run("booster", "autosweep", "on");
+  assert.equal(f.cfg.booster.autoKick, true);
   readError = true;
   await runAutoBoosters();
   assert.deepEqual(grants, []);
@@ -371,14 +379,21 @@ test("auto sweep repairs missing perks and removes stale access after checking f
   await runAutoBoosters();
   assert.deepEqual(calls.filter(([id]) => id === f.guild.id).map(([, after]) => after), ["0", NINA, exempt]);
   assert.deepEqual(grants, [ALEX]);
-  assert.deepEqual(revokes, [NINA, absent]);
+  assert.deepEqual(revokes, []);
+  assert.deepEqual(kicks, [NINA, absent]);
   await runAutoBoosters();
   assert.deepEqual(grants, [ALEX]);
-  assert.deepEqual(revokes, [NINA, absent]);
-  f.cfg.booster.autoSweep = false;
+  assert.deepEqual(revokes, []);
+  assert.deepEqual(kicks, [NINA, absent]);
+  await f.run("booster", "autosweep", "off");
+  assert.equal(f.cfg.booster.autoKick, false);
+  perkRows.unshift(makeRow(NINA, []));
+  perkRows.sort((a, b) => a.user.id.localeCompare(b.user.id));
   calls.length = 0;
   await runAutoBoosters();
   assert.deepEqual(calls, []);
+  await f.run("booster", "sweep");
+  assert.deepEqual(kicks, [NINA, absent, NINA]);
 });
 
 test("chat earns XP with the existing cooldown and preserves numeric-string XP from disk", async (t) => {
@@ -454,4 +469,23 @@ test("manual XP reconciles a failed reward on the next XP gain without needing a
   assert.ok(target.roles.cache.has(ROLE));
   assert.equal(f.cfg.xp[NINA].rewardRetry, undefined);
   assert.match(announcements[0].content, /you earned/);
+});
+
+test("warn sends only a PNG in DM and the mod log is plain text", async () => {
+  const f = fixture();
+  const dms = [], logs = [];
+  let delivered;
+  const delivery = new Promise(resolve => { delivered = resolve; });
+  f.members.get(NINA).user.send = async payload => { dms.push(payload); delivered(); };
+  f.msg.member.roles.highest.position = 10;
+  f.cfg.modlog = CHAN;
+  f.guild.channels.cache.set(CHAN, { send: async payload => { logs.push(payload); } });
+  await f.run("warn", NINA, "Please follow the channel rules");
+  await delivery;
+  assert.equal(dms.length, 1);
+  assert.equal(dms[0].content, undefined);
+  assert.equal(dms[0].embeds, undefined);
+  assert.equal(dms[0].files[0].name, "warning.png");
+  assert.match(logs[0].content, /Please follow the channel rules/);
+  assert.equal(logs[0].embeds, undefined);
 });
