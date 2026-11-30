@@ -61,7 +61,21 @@ If a member has several configured roles, sync uses the highest one. It only inc
 
 The bot reads the channel all the way to the oldest available message. It accepts announcements such as `<@USER_ID> has reached lvl **19**` from the specified bot. It matches real Discord mentions by ID and takes the highest observed level for each current member. Reward mentions at the end of an announcement are ignored. Configured roles still provide a fallback for missing history or a higher confirmed level. Role mappings are optional in channel mode.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:d6cb30202dd228898d2ba044b508e0e909397669159ea3a6cf8c63ccd2ef32a4 -->
+
 Re-running the sync never reduces XP. Deleted announcements, levels that were never posted, and progress within a level cannot be recovered from the channel. An incomplete scan, unreadable source, or ambiguous announcement blocks saves. The bot and command user need **View Channel** and **Read Message History** in the source channel; enable both **Message Content Intent** and **Server Members Intent** for the bot. For a long scan, `,levelling sync cancel` stops it before saving. The scan starts at the newest page available when it begins; re-run if new announcements arrived during the scan.
+
+## Booster perks and ongoing XP
+
+To use a second server for perks, invite the bot there, then run `,booster perks <server ID>` and `,booster access <role ID>` from the main server. Use a role dedicated to this Booster setup. The bot needs **Manage Roles** and a higher role than each role it manages, in both servers. Enable **Server Members Intent**. Boosters must join the perks server before the bot can grant its role.
+
+With Booster enabled, the bot checks roles at startup and every 15 minutes, restoring missing roles for active boosters and removing stale roles while respecting exemptions. Use `,booster autosweep off` to disable this periodic check. Manual `,booster sync` grants missing roles; `,booster sweep` removes stale roles. If the source member scan fails, the sweep does not remove any roles.
+
+Run `,levelling status [@member]` to see whether chat XP is enabled, the current XP, and how long remains before the next eligible message. Run `,levelling on` to enable XP after an import if it is off. Ordinary messages grant 15–25 XP once per member per cooldown: 60 seconds by default, adjustable with `,levelling cooldown <5–300>`. Enable **Message Content Intent** for message processing. The bot needs **Manage Roles** and a higher role than the reward to give a level reward.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 
 <!-- /coderabbit-ai-generated:v1 -->

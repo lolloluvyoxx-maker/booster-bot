@@ -270,8 +270,7 @@ test("a Booster update repairs missing access in a perks-only setup without repe
     id, roles: { cache: new Collection(), add: async (role) => acts.push(role) },
   }) } });
   try {
-    await client.listeners("guildMemberUpdate")[0]({ partial: true }, booster);
-    await new Promise(setImmediate);
+    await client.listeners("guildMemberAvailable")[0](booster);
     assert.deepEqual(acts, [ROLE]);
   } finally { client.guilds.cache.delete(CHAN); }
 });
@@ -279,10 +278,11 @@ test("a Booster update repairs missing access in a perks-only setup without repe
 test("Booster removes perks when a booster leaves and reports the result as a compact card", async () => {
   const f = fixture();
   const booster = f.members.get(NINA), sent = [], removals = [];
+  const dedicatedPerks = "100000000000000006";
   booster.premiumSince = new Date();
-  f.cfg.booster = { ...f.cfg.booster, enabled: true, perksGuildId: CHAN, perksRoleId: ROLE, logChannel: CHAN };
+  f.cfg.booster = { ...f.cfg.booster, enabled: true, perksGuildId: dedicatedPerks, perksRoleId: ROLE, logChannel: CHAN };
   f.guild.channels.cache.set(CHAN, { send: async (payload) => sent.push(payload) });
-  client.guilds.cache.set(CHAN, { name: "Perks", members: { fetch: async ({ user, force }) => {
+  client.guilds.cache.set(dedicatedPerks, { name: "Perks", members: { fetch: async ({ user, force }) => {
     assert.equal(user, NINA);
     assert.equal(force, true);
     return { roles: { cache: new Collection([[ROLE, {}]]), remove: async (role) => removals.push(role) } };
@@ -292,5 +292,95 @@ test("Booster removes perks when a booster leaves and reports the result as a co
     assert.deepEqual(removals, [ROLE]);
     assert.equal(sent[0].files[0].name, "booster.png");
     assert.match(sent[0].files[0].description, /access removed/);
-  } finally { client.guilds.cache.delete(CHAN); }
+  } finally { client.guilds.cache.delete(dedicatedPerks); }
+});
+
+test("auto sweep repairs missing perks and removes stale access after checking fresh membership", async (t) => {
+  const f = fixture(), perk = fixture(), grants = [], revokes = [];
+  const absent = "100000000000000010", changed = "100000000000000011", exempt = "100000000000000012";
+  const boost = "2026-11-01T00:00:00.000Z";
+  const makeRow = (id, roles, premium_since = null) => ({ user: { id }, roles, premium_since });
+  const mainRows = [makeRow(ALEX, [], boost), makeRow(NINA, []), makeRow(changed, []), makeRow(exempt, [OTHER])];
+  const perkRows = [makeRow(ALEX, []), makeRow(NINA, [ROLE]), makeRow(absent, [ROLE]), makeRow(changed, [ROLE]), makeRow(exempt, [ROLE])];
+  let readError = false;
+  const calls = [];
+  const byGuild = new Map([[f.guild.id, mainRows], [perk.guild.id, perkRows]]);
+  const service = { guilds: client.guilds, rest: { get: async (route, { query }) => {
+    const id = route.split("/")[2];
+    const after = query.get("after");
+    assert.equal(query.get("limit"), "1000");
+    calls.push([id, after]);
+    if (readError && id === f.guild.id && after !== "0") throw new Error("incomplete scan");
+    return byGuild.get(id).filter((row) => BigInt(row.user.id) > BigInt(after)).slice(0, 2);
+  } } };
+  const buildRoles = (row) => ({
+    cache: new Map(row.roles.map((id) => [id, true])),
+    add: async (id) => { grants.push(row.user.id); row.roles.push(id); },
+    remove: async (id) => { revokes.push(row.user.id); row.roles.splice(row.roles.indexOf(id), 1); },
+  });
+  for (const { guild } of [f, perk]) {
+    guild.client = service;
+    const rows = byGuild.get(guild.id);
+    guild.members.fetch = async ({ user, force, cache }) => {
+      assert.equal(force, true);
+      assert.equal(cache, false);
+      const row = rows.find(({ user: u }) => u.id === user);
+      if (!row) throw Object.assign(new Error("unknown member"), { code: 10007 });
+      if (guild === f.guild && user === absent) assert.fail("departed member unexpectedly found");
+      return { premiumSince: user === changed || row.premium_since, roles: buildRoles(row) };
+    };
+    client.guilds.cache.set(guild.id, guild);
+  }
+  t.after(() => { client.guilds.cache.delete(f.guild.id); client.guilds.cache.delete(perk.guild.id); });
+  perk.guild.roles.cache.set(ROLE, { id: ROLE, editable: true });
+  Object.assign(f.cfg.booster, { enabled: true, perksGuildId: perk.guild.id, perksRoleId: ROLE, exemptRoles: [OTHER] });
+  const { runAutoBoosters } = require("../index");
+
+  readError = true;
+  await runAutoBoosters();
+  assert.deepEqual(grants, []);
+  assert.deepEqual(revokes, []);
+  readError = false;
+  calls.length = 0;
+  await runAutoBoosters();
+  assert.deepEqual(calls.filter(([id]) => id === f.guild.id).map(([, after]) => after), ["0", NINA, exempt]);
+  assert.deepEqual(grants, [ALEX]);
+  assert.deepEqual(revokes, [NINA, absent]);
+  await runAutoBoosters();
+  assert.deepEqual(grants, [ALEX]);
+  assert.deepEqual(revokes, [NINA, absent]);
+  f.cfg.booster.autoSweep = false;
+  calls.length = 0;
+  await runAutoBoosters();
+  assert.deepEqual(calls, []);
+});
+
+test("chat earns XP with the existing cooldown and preserves numeric-string XP from disk", async (t) => {
+  const f = fixture();
+  const dispatch = client.listeners("messageCreate")[0];
+  const chat = (content, extra = {}) => dispatch({ ...f.msg, content, ...extra });
+  const now = Date.now();
+  const clock = t.mock.method(Date, "now", () => now);
+  t.mock.method(Math, "random", () => 0);
+  await chat("ordinary chat");
+  assert.equal(f.cfg.xp[ALEX], undefined);
+  f.cfg.leveling = true;
+  f.cfg.xp[ALEX] = { total: "300", last: now + 1000 };
+  await chat(", hello");
+  assert.deepEqual(f.cfg.xp[ALEX], { total: 315, last: now });
+  clock.mock.mockImplementation(() => now + 59_999);
+  await chat("another message");
+  assert.equal(f.cfg.xp[ALEX].total, 315);
+  await f.run("levelling", "status");
+  assert.match(f.replies.at(-1).content, /Next XP in \*\*1s/);
+  clock.mock.mockImplementation(() => now + 60_000);
+  await chat(",prefix");
+  await chat("system", { system: true });
+  assert.equal(f.cfg.xp[ALEX].total, 315);
+  await chat("another message");
+  assert.equal(f.cfg.xp[ALEX].total, 330);
+  await f.run("levelling", "cooldown", "5");
+  clock.mock.mockImplementation(() => now + 65_000);
+  await chat("new message");
+  assert.equal(f.cfg.xp[ALEX].total, 345);
 });
