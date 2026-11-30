@@ -6,5 +6,7 @@ UPDATE xx_bot_state SET data=(SELECT data FROM xx_pre_rows_backup WHERE id=1),re
 WHERE id=1 AND EXISTS(SELECT 1 FROM xx_pre_rows_backup WHERE id=1);
 DO $$ BEGIN
  IF NOT EXISTS(SELECT 1 FROM xx_pre_rows_backup WHERE id=1) THEN RAISE EXCEPTION 'Missing backup'; END IF; END $$;
-DROP TABLE booster_state, member_xp, xx_pre_rows_backup;
+DROP TABLE IF EXISTS xp_ledger CASCADE;
+DROP TABLE booster_member, booster_kick_audit, booster_state, member_xp, xx_pre_rows_backup;
+DROP FUNCTION IF EXISTS xx_record_xp(),xx_ledger_immutable();
 COMMIT;

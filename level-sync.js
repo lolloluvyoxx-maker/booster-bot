@@ -60,6 +60,7 @@ async function syncLevelRoles({ guild, getState, listPage, cumulative, commit, p
   }
 
   // Re-read state after the last request to preserve XP gained during the scan.
+  if (Number.isInteger(guild.memberCount) && scanned!==guild.memberCount) throw new LevelSyncError("Incomplete member scan. No changes were saved.");
   if (!scanned && guild.memberCount > 0) throw new LevelSyncError("Discord returned no members for this server. Try the sync again.");
   signal?.throwIfAborted();
   if (history && !preview && !matchedLogs) throw new LevelSyncError("No recognized announcements belong to current members. No sync changes were saved.");
@@ -73,10 +74,11 @@ async function syncLevelRoles({ guild, getState, listPage, cumulative, commit, p
   let next = null, raised = 0, rewardHistory = 0;
   for (const [id, { level, total }] of minimums) {
     const previous = state.xp[id];
-    if (Object.hasOwn(state.xp, id) && (!previous || !Number.isSafeInteger(previous.total) || previous.total < 0)) {
+    const totalValue=typeof previous?.total==="string" && /^\d+$/.test(previous.total)?Number(previous.total):previous?.total;
+    if (Object.hasOwn(state.xp, id) && (!previous || !Number.isSafeInteger(totalValue) || totalValue < 0)) {
       throw new LevelSyncError(`The stored XP for member ${id} is invalid. No sync changes were saved.`);
     }
-    const oldTotal = previous?.total ?? 0;
+    const oldTotal = totalValue ?? 0;
     const oldFloor = previous?.syncedRewardLevel ?? 0;
     if (oldTotal >= total && oldFloor >= level) continue;
     if (oldTotal < total) raised++;

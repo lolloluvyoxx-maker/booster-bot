@@ -144,8 +144,9 @@ test("XP preview never writes, apply rejects conflicts and exports actual level 
   f.source({content:`<@${ALEX}> | total XP 1`});
   await f.run("lbread","apply");
   assert.equal(f.cfg.xp[ALEX].total,cumulative(2)+30);
+  let csv; f.msg.author.send=async p=>{csv=p.files[0].attachment.toString()};
   await f.run("lbread", "export");
-  const csv = f.replies.at(-1).files[0].attachment.toString();
+  assert.equal(f.replies.at(-1).files,undefined);
   assert.ok(csv.includes(`"${NINA}","Nina","${cumulative(3)}","3","Gold","3"`));
   assert.ok(csv.includes(`"${ALEX}","Alex","${cumulative(2) + 30}","2","",""`));
   assert.equal(parseXpRows(["Name | level 2 | XP 10 | progress 20"]).invalid.length, 1);
@@ -273,7 +274,7 @@ test("a Booster update repairs missing access in a perks-only setup without repe
   booster.premiumSince = new Date();
   booster.client = client;
   booster.send = async () => acts.push("dm");
-  client.guilds.cache.set(CHAN, { id:CHAN,roles:{cache:new Map([[ROLE,{editable:true}]])}, members: { fetch: async (id) => ({
+  client.guilds.cache.set(CHAN, { id:CHAN,roles:{cache:new Map([[ROLE,{editable:true,permissions:{has:()=>false}}]])}, members: { fetch: async (id) => ({
     id, roles: { cache: new Collection(), add: async (role) => acts.push(role) },
   }) } });
   try {
@@ -315,7 +316,7 @@ test("Booster removes perks when a booster leaves and reports the result as a co
   booster.premiumSince = new Date();
   f.cfg.booster = { ...f.cfg.booster, enabled: true, perksGuildId: dedicatedPerks, accessBinding:dedicatedPerks+":"+ROLE, perksRoleId: ROLE, logChannel: CHAN };
   f.guild.channels.cache.set(CHAN, { send: async (payload) => sent.push(payload) });
-  client.guilds.cache.set(dedicatedPerks, { id:dedicatedPerks,roles:{cache:new Map([[ROLE,{editable:true}]])}, name: "Perks", members: { fetch: async ({ user, force }) => {
+  client.guilds.cache.set(dedicatedPerks, { id:dedicatedPerks,roles:{cache:new Map([[ROLE,{editable:true,permissions:{has:()=>false}}]])}, name: "Perks", members: { fetch: async ({ user, force }) => {
     assert.equal(user, NINA);
     assert.equal(force, true);
     return { roles: { cache: new Collection([[ROLE, {}]]), remove: async (role) => removals.push(role) } };
@@ -370,13 +371,15 @@ test("sweeps check fresh membership and kick only ineligible perk members", asyn
     client.guilds.cache.set(guild.id, guild);
   }
   t.after(() => { client.guilds.cache.delete(f.guild.id); client.guilds.cache.delete(perk.guild.id); });
-  perk.guild.roles.cache.set(ROLE, { id: ROLE, editable: true });
+  perk.guild.roles.cache.set(ROLE, { id: ROLE, editable: true,permissions:{has:()=>false} });
   Object.assign(f.cfg.booster, { enabled: true, perksGuildId: perk.guild.id, accessBinding:perk.guild.id+":"+ROLE, perksRoleId: ROLE, exemptRoles: [OTHER] });
   const { runAutoBoosters } = require("../index");
 
   f.msg.client = service;
+  f.cfg.booster.logChannel=CHAN; f.guild.channels.cache.set(CHAN,{isSendable:()=>true,permissionsFor:()=>({has:()=>true}),send:async()=>{}});
   f.guild.memberCount = mainRows.length;
   perk.guild.memberCount = perkRows.length;
+  f.guild.roles.fetch=async()=>f.guild.roles.cache;
   perk.guild.roles.fetch = async () => perk.guild.roles.cache;
   await f.run("booster", "autosweep", "on");
   assert.equal(f.cfg.booster.autoKick, true);
@@ -527,7 +530,7 @@ test("perks binding requires destination authority; late booster join restores a
   f.msg.client=client; pg.members.fetch=async()=>({permissions:{has:()=>false}});
   await f.run("booster","perks",pg.id);assert.equal(b.perksGuildId,null);
   pg.ownerId=ALEX;await f.run("booster","perks",pg.id);assert.equal(b.perksGuildId,pg.id);
-  pg.roles.cache.set(ROLE,{id:ROLE,name:"perk",editable:true,managed:true});
+  pg.roles.cache.set(ROLE,{id:ROLE,name:"perk",editable:true,managed:true,permissions:{has:()=>false}});
   await f.run("booster","access",ROLE);assert.equal(b.perksRoleId,null);
   pg.roles.cache.get(ROLE).managed=false;await f.run("booster","access",ROLE);
   assert.equal(b.accessBinding,pg.id+":"+ROLE);b.enabled=true;
@@ -545,4 +548,40 @@ test("XP policy rejects invalid ranges and duplicate/excluded messages; role and
   const award=assess(f.msg,cfg,0);assert.equal(award.amount,60);award.accepted();
   assert.equal(assess({...f.msg,content:"HELLO"},cfg,60000),null);
   cfg=configure(cfg,["exclude","channel",CHAN,"on"]);assert.equal(assess(f.msg,cfg,999999),null);
+});
+
+test("manual undo compensates only its delta and preserves chat and the original audit row",async()=>{
+  const f=fixture(); f.cfg.leveling=true;
+  await f.run("addxp",NINA,"100");
+  await client.listeners("messageCreate")[0]({...f.msg,author:f.members.get(NINA).user,member:f.members.get(NINA),content:"hello world"});
+  const before=f.cfg.xp[NINA].total;
+  await f.run("levelling","undo",NINA);
+  assert.equal(f.cfg.xp[NINA].total,before-100);
+  await f.run("levelling","undo",NINA);assert.equal(f.cfg.xp[NINA].total,before-100);
+  await f.run("levelling","history",NINA);assert.match(f.replies.at(-1).content,/undo.*-100/);assert.match(f.replies.at(-1).content,/addxp.*100/);
+});
+
+test("manual and scheduled sweep share the source lock",async()=>{
+  const f=fixture();let scans=0,release;
+  const gate=new Promise(r=>release=r),rows=[{user:{id:ALEX},roles:[],premium_since:null}];
+  f.guild.memberCount=1; f.guild.client={rest:{get:async(_,o)=>{scans++;await gate;return o.query.get("after")==="0"?rows:[]}},guilds:client.guilds};
+  const first=f.run("booster","sweep");await new Promise(setImmediate);
+  await f.run("booster","sweep","confirm");
+  assert.equal(scans,1);release();await first;assert.equal(scans,2);
+});
+
+test("invalid manual amounts and privileged reward roles never change XP or mappings",async()=>{
+  const f=fixture();await f.run("addxp",NINA,"100garbage");await f.run("setlevel",NINA,"5.5");
+  assert.equal(f.cfg.xp[NINA],undefined);
+  f.guild.roles.cache.set(ROLE,{id:ROLE,permissions:{has:p=>p===P.Administrator}});
+  await f.run("levelreward","map","3",ROLE);assert.deepEqual(f.cfg.levelRewards,{});
+});
+
+test("replace keeps the old mapped role when Discord refuses the replacement",async()=>{
+  const f=fixture(),member=f.members.get(NINA);
+  Object.assign(f.cfg,{levelRewards:{1:ROLE,2:CHAN},rewardMode:"replace",xp:{[NINA]:{total:cumulative(2)}}});
+  member.roles.cache.set(ROLE,{}); member.roles.add=async()=>{throw Object.assign(Error("permission"),{code:50013})};
+  member.roles.remove=async id=>member.roles.cache.delete(id);
+  await require("../index").reconcileRewards(f.guild);
+  assert.ok(member.roles.cache.has(ROLE));assert.ok(f.cfg.xp[NINA].rewardRetry);
 });

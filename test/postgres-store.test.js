@@ -1,36 +1,117 @@
-const {test}=require("node:test");
-const assert=require("node:assert/strict");
-const {Client}=require("pg");
-const {openPostgres}=require("../postgres-store");
-test("migration, exclusive lease, concurrent cooldown awards, backup and restart", {skip:!process.env.TEST_DATABASE_URL}, async t=>{
-  const base=process.env.TEST_DATABASE_URL, admin=new Client({connectionString:base}); await admin.connect();
-  const schema='bot_test_'+process.pid;
-  await admin.query('CREATE SCHEMA '+schema);
-  const url=new URL(base); url.searchParams.set('options','-c search_path='+schema);
-  let db;
-  t.after(async()=>{await db?.close(); await admin.query('DROP SCHEMA '+schema+' CASCADE'); await admin.end()});
-  const seed={guilds:{"1":{xp:{"2":{total:"20",last:0,note:"kept"}},booster:{dm:true}}},afk:{},extra:"a\u0000b"};
-  db=await openPostgres(url.href,()=>seed);
-  await assert.rejects(openPostgres(url.href,()=>assert.fail()),{code:"INSTANCE_ACTIVE"});
-  assert.equal(db.data.guilds["1"].xp["2"].total,20);
-  const awards=await Promise.all(Array.from({length:100},()=>db.award("1","2",15,60000)));
-  assert.equal(awards.filter(Boolean).length,1);
-  // Independent session sees the committed award even without any blob flush.
-  assert.equal((await admin.query('SELECT total FROM '+schema+'.member_xp')).rows[0].total,"35");
-  await db.close(); db=null;
-  db=await openPostgres(url.href,()=>assert.fail());
-  assert.equal(db.data.guilds["1"].xp["2"].total,35);
-  assert.equal(db.data.guilds["1"].xp["2"].note,"kept");
-  assert.equal(db.data.extra,seed.extra);
-  await db.close(); db=null;
-  const {spawnSync}=require("node:child_process");
-  const child=spawnSync(process.execPath,["-e",`(async()=>{const db=await require("./postgres-store").openPostgres(process.env.TEST_CRASH_URL,()=>({}));
-    await db.award("1","3",17,60000);process.kill(process.pid,"SIGKILL")})()`],{cwd:require("node:path").resolve(__dirname,".."),env:{...process.env,TEST_CRASH_URL:url.href}});
-  assert.equal(child.signal,"SIGKILL"); db=await openPostgres(url.href,()=>assert.fail());
-  assert.equal(db.data.guilds["1"].xp["3"].total,17);
-  await admin.query('INSERT INTO '+schema+".member_xp(guild_id,user_id,total,present) SELECT '5', i::text,i,i!=10000 FROM generate_series(1,10000) i");
-  const start=performance.now();assert.equal(await db.rank("5","9998"),2);
-  const ms=performance.now()-start;t.diagnostic("SQL rank, 10k rows: "+ms.toFixed(2)+" ms");assert.ok(ms<200);
-  assert.equal((await db.page("5",0)).rows[0][0],"9999");
-  assert.equal((await admin.query('SELECT data FROM '+schema+'.xx_pre_rows_backup')).rows[0].data.guilds["1"].xp["2"].total,"20");
-});
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const { Client } = require("pg");
+const { openPostgres } = require("../postgres-store");
+test(
+  "migration, exclusive lease, concurrent cooldown awards, backup and restart",
+  { skip: !process.env.TEST_DATABASE_URL },
+  async (t) => {
+    const base = process.env.TEST_DATABASE_URL,
+      admin = new Client({ connectionString: base });
+    await admin.connect();
+    const schema = "bot_test_" + process.pid;
+    await admin.query("CREATE SCHEMA " + schema);
+    const url = new URL(base);
+    url.searchParams.set("options", "-c search_path=" + schema);
+    let db;
+    t.after(async () => {
+      await db?.close();
+      await admin.query("DROP SCHEMA " + schema + " CASCADE");
+      await admin.end();
+    });
+    const seed = {
+      guilds: {
+        1: {
+          xp: { 2: { total: "20", last: 0, note: "kept" } },
+          booster: { dm: true },
+          boosterState: {
+            target: "9",
+            pending: { 2: 123 },
+            notifications: { 2: "active" },
+            audit: [{ id: "3", status: "checking" }],
+          },
+        },
+      },
+      afk: {},
+      extra: "a\u0000b",
+    };
+    db = await openPostgres(url.href, () => seed);
+    await assert.rejects(
+      openPostgres(url.href, () => assert.fail()),
+      { code: "INSTANCE_ACTIVE" },
+    );
+    assert.equal(db.data.guilds["1"].xp["2"].total, 20);
+    const awards = await Promise.all(
+      Array.from({ length: 100 }, () => db.award("1", "2", 15, 60000)),
+    );
+    assert.equal(awards.filter(Boolean).length, 1);
+    // Independent session sees the committed award even without any blob flush.
+    assert.equal(
+      (await admin.query("SELECT total FROM " + schema + ".member_xp")).rows[0]
+        .total,
+      "35",
+    );
+    await db.close();
+    db = null;
+    db = await openPostgres(url.href, () => assert.fail());
+    assert.equal(db.data.guilds["1"].xp["2"].total, 35);
+    assert.equal(db.data.guilds["1"].xp["2"].note, "kept");
+    assert.deepEqual(
+      db.data.guilds["1"].boosterState,
+      seed.guilds["1"].boosterState,
+    );
+    assert.equal((await db.history("1", "2"))[0].source, "chat");
+    await assert.rejects(
+      admin.query("DELETE FROM " + schema + ".xp_ledger"),
+      /append-only/,
+    );
+    assert.equal(db.data.extra, seed.extra);
+    await db.close();
+    db = null;
+    const { spawnSync } = require("node:child_process");
+    const child = spawnSync(
+      process.execPath,
+      [
+        "-e",
+        `(async()=>{const db=await require("./postgres-store").openPostgres(process.env.TEST_CRASH_URL,()=>({}));
+    await db.award("1","3",17,60000);process.kill(process.pid,"SIGKILL")})()`,
+      ],
+      {
+        cwd: require("node:path").resolve(__dirname, ".."),
+        env: { ...process.env, TEST_CRASH_URL: url.href },
+      },
+    );
+    assert.equal(child.signal, "SIGKILL");
+    db = await openPostgres(url.href, () => assert.fail());
+    assert.equal(db.data.guilds["1"].xp["3"].total, 17);
+    await admin.query(
+      "INSERT INTO " +
+        schema +
+        ".member_xp(guild_id,user_id,total,present) SELECT '5', i::text,i,i!=10000 FROM generate_series(1,10000) i",
+    );
+    const start = performance.now();
+    assert.equal(await db.rank("5", "9998"), 2);
+    const ms = performance.now() - start;
+    t.diagnostic("SQL rank, 10k rows: " + ms.toFixed(2) + " ms");
+    assert.ok(ms < 200);
+    assert.equal((await db.page("5", 0)).rows[0][0], "9999");
+    assert.equal(
+      (await admin.query("SELECT data FROM " + schema + ".xx_pre_rows_backup"))
+        .rows[0].data.guilds["1"].xp["2"].total,
+      "20",
+    );
+    await db.close();
+    db = null;
+    await admin.query("SET search_path TO " + schema);
+    await admin.query(
+      require("node:fs").readFileSync(
+        require("node:path").join(__dirname, "../sql/rollback.sql"),
+        "utf8",
+      ),
+    );
+    assert.deepEqual(
+      (await admin.query("SELECT data FROM xx_bot_state")).rows[0].data,
+      seed,
+    );
+  },
+);

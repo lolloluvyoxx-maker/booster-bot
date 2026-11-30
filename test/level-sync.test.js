@@ -162,3 +162,11 @@ test("levelreward map registers an existing Discord role without querying or edi
   await cmd.fn(m, ["map", "1", `<@&${roleId}>`], ",");
   assert.deepEqual(G(guild.id).levelRewards, { 25: roleId });
 });
+
+test("sync accepts safely numeric legacy XP and fails on an undersized roster",async()=>{
+  const guild=mockGuild();guild.memberCount=2;
+  const state={levelRewards:rewards,xp:{1:{total:"500000"}}};
+  const options={guild,cumulative,getState:()=>state,listPage:async()=>[member(1,["bronze"])],commit:(_,next)=>{state.xp=next}};
+  await assert.rejects(syncLevelRoles(options),/incomplete/i);
+  guild.memberCount=1;await syncLevelRoles(options);assert.equal(Number(state.xp[1].total),500000);
+});

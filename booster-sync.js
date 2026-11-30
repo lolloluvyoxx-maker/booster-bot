@@ -6,19 +6,31 @@ async function listBoostMembers(guild, signal) {
   let after = "0";
   for (;;) {
     const page = await guild.client.rest.get(Routes.guildMembers(guild.id), {
-      query: new URLSearchParams({ limit: "1000", after }), signal,
+      query: new URLSearchParams({ limit: "1000", after }),
+      signal,
     });
-    if (!Array.isArray(page) || page.length > 1000) throw new Error("invalid member page");
+    if (!Array.isArray(page) || page.length > 1000)
+      throw new Error("invalid member page");
     if (!page.length) {
-      if (!Number.isSafeInteger(guild.memberCount) || found.size !== guild.memberCount) throw new Error("incomplete member roster");
+      if (
+        !Number.isSafeInteger(guild.memberCount) ||
+        found.size !== guild.memberCount
+      )
+        throw new Error("incomplete member roster");
       return found;
     }
     const cursor = BigInt(after);
     let last = cursor;
     for (const member of page) {
       const id = member?.user?.id;
-      if (typeof id !== "string" || !/^\d{1,20}$/.test(id) || BigInt(id) <= cursor ||
-          found.has(id) || !Array.isArray(member.roles)) throw new Error("invalid or repeated member");
+      if (
+        typeof id !== "string" ||
+        !/^\d{1,20}$/.test(id) ||
+        BigInt(id) <= cursor ||
+        found.has(id) ||
+        !Array.isArray(member.roles)
+      )
+        throw new Error("invalid or repeated member");
       if (BigInt(id) > last) last = BigInt(id);
       found.set(id, member);
     }
@@ -27,8 +39,15 @@ async function listBoostMembers(guild, signal) {
 }
 
 async function freshBoostMember(guild, id) {
-  try { return await guild.members.fetch({ user: id, force: true, cache: false }); }
-  catch (e) {
+  try {
+    const member = await guild.members.fetch({
+      user: id,
+      force: true,
+      cache: false,
+    });
+    if (!member || member.partial) throw new Error("uncertain membership");
+    return member;
+  } catch (e) {
     if (Number(e.code) === 10007) return null;
     throw e;
   }
@@ -37,23 +56,42 @@ async function freshBoostMember(guild, id) {
 module.exports = { listBoostMembers, freshBoostMember };
 
 // Finish planning every candidate before making a destructive request.
-async function guardedSweep({ ids, inspect, valid, state, persist, alert, dry, now = Date.now(),
-  graceMs, maxCount = 5, maxPercent = 10, population, source, target }) {
+async function guardedSweep({
+  ids,
+  inspect,
+  valid,
+  state,
+  persist,
+  alert,
+  dry,
+  now = Date.now(),
+  graceMs,
+  maxCount = 5,
+  maxPercent = 10,
+  population,
+  source,
+  target,
+}) {
   const result = { kicked: 0, candidates: [], pending: 0, blocked: false };
-  const next = {}, grants = [];
+  const next = {},
+    grants = [];
   for (const id of ids) {
     const row = await inspect(id);
     if (!row) continue;
     if (row.grant) grants.push(id);
     if (!row.candidate) continue;
-    const since = state.target === target && Number.isSafeInteger(state.pending?.[id]) ? state.pending[id] : now;
+    const since =
+      state.target === target && Number.isSafeInteger(state.pending?.[id])
+        ? state.pending[id]
+        : now;
     next[id] = since;
     result.candidates.push(id);
     if (now - since < graceMs) result.pending++;
   }
   if (!valid()) throw new Error("configuration changed");
   if (!dry) {
-    state.target = target; state.pending = next;
+    state.target = target;
+    state.pending = next;
     await persist();
     for (const id of grants) {
       if (!valid()) throw new Error("configuration changed");
@@ -61,24 +99,50 @@ async function guardedSweep({ ids, inspect, valid, state, persist, alert, dry, n
       if (fresh?.grant && valid()) await fresh.grant();
     }
   }
-  if (result.candidates.length > maxCount || result.candidates.length * 100 > population * maxPercent) {
+  if (
+    result.candidates.length > maxCount ||
+    result.candidates.length * 100 > population * maxPercent
+  ) {
     result.blocked = true;
-    if (!dry) await alert('Sweep stopped: ' + result.candidates.length + '/' + population + ' candidates exceed the safety limit.');
+    if (!dry)
+      await alert(
+        "Sweep stopped: " +
+          result.candidates.length +
+          "/" +
+          population +
+          " candidates exceed the safety limit.",
+      );
     return result;
   }
   if (dry) return result;
   for (const [id, since] of Object.entries(next)) {
     if (now - since < graceMs || state.pending[id] !== since) continue;
-    const entry = { id, source, target, since, at: Date.now(), reason: 'no current source boost; grace elapsed', status: 'checking' };
+    const entry = {
+      id,
+      source,
+      target,
+      since,
+      at: Date.now(),
+      reason: "no current source boost; grace elapsed",
+      status: "checking",
+    };
     (state.audit ??= []).push(entry);
     await persist(); // An uncertain request after a crash remains visible in the audit.
     if (!valid()) throw new Error("configuration changed");
     const row = await inspect(id);
     if (!valid()) throw new Error("configuration changed");
-    if (!row?.candidate || state.pending[id] !== since) entry.status = 'cancelled';
+    if (!row?.candidate || state.pending[id] !== since)
+      entry.status = "cancelled";
     else {
-      try { await row.kick(); entry.status = 'kicked'; result.kicked++; }
-      catch (e) { entry.status = 'unconfirmed'; await persist(); throw e; }
+      try {
+        await row.kick();
+        entry.status = "kicked";
+        result.kicked++;
+      } catch (e) {
+        entry.status = "unconfirmed";
+        await persist();
+        throw e;
+      }
     }
     delete state.pending[id];
     await persist();
