@@ -16,6 +16,7 @@ module.exports =
     flushFile,
     applyRewards,
     levelAnnouncement,
+    deliverLevelAnnouncements,
   }) =>
   async (m, g) => {
     const earned = await withXpGuild(m.guild.id, async () => {
@@ -29,6 +30,15 @@ module.exports =
       const eligible = assess(m, policy(g), now);
       if (!eligible) return;
       const { amount } = eligible;
+      const destination = g.levelChannel;
+      const makeAnnouncements = total => Array.from(
+        { length: levelOf(total).level - before },
+        (_, index) => ({
+          id: require("node:crypto").randomBytes(12).toString("hex"),
+          channelId: destination,
+          content: levelAnnouncement(g,m,before + index + 1,total).slice(0,2000),
+        }),
+      );
       const postgres = getPostgres();
       if (postgres) {
         const accepted = await queueDb(async () => {
@@ -37,6 +47,7 @@ module.exports =
             m.author.id,
             amount,
             xpCooldown(g) * 1000,
+            destination ? makeAnnouncements : undefined,
           );
           if (row) {
             Object.assign(u, { total: row.total, last: row.last });
@@ -58,7 +69,11 @@ module.exports =
             actor: m.author.id,
           }),
         );
+        const pending = destination ? (g.pendingLevelAnnouncements ??= []) : null;
+        const size = pending?.length;
+        if (pending) pending.push(...makeAnnouncements(u.total));
         if (!flushFile()) {
+          if (pending) pending.length = size;
           if (!existing) delete g.xp[m.author.id];
           ledger.pop();
           u.total = previous;
@@ -69,13 +84,14 @@ module.exports =
       eligible.accepted();
       const total = u.total;
       const after = levelOf(total).level;
-      return { u, before, after, total };
+      return { u, before, after, total, destination };
     });
     if (!earned) return;
-    const {u,before,after,total} = earned;
+    const {u,before,after,total,destination} = earned;
     const leveledUp = after > before;
     if (!leveledUp && !u.rewardRetry) return;
-    return withRewardMember(m.guild.id, m.author.id, async () => {
+    const delivery = destination && leveledUp ? deliverLevelAnnouncements(m.guild) : null;
+    const reward = withRewardMember(m.guild.id, m.author.id, async () => {
       const active = g.xp[m.author.id];
       if (!active || xpTotal(active.total) === null || levelOf(xpTotal(active.total)).level < after) return;
       if (leveledUp || active.rewardRetry) {
@@ -98,26 +114,17 @@ module.exports =
           else return;
           save();
         });
-        if (!leveledUp && !added.length) return;
-        const text = leveledUp
-          ? levelAnnouncement(g, m, after, total)
-          : `<@${m.author.id}>`;
-        const configured =
-          g.levelChannel && m.guild.channels.cache.get(g.levelChannel);
-        const ch = configured?.isSendable?.() ? configured : m.channel;
-        const earned = added.length
-          ? ` you earned ${added.map((id) => `<@&${id}>`).join(", ")}.`
-          : "";
-        const payload = {
-          content: (text + earned).slice(0, 2000),
-          allowedMentions: { parse: [] },
-        };
-        try {
-          await ch.send(payload);
-        } catch (e) {
-          console.error("[level announcement]", e.code || e.name);
-          if (ch !== m.channel) await m.channel.send(payload).catch(() => {});
+        // Configured channels use the persisted queue, independently of role requests.
+        if (destination || (!leveledUp && !added.length)) return;
+        const bonus = added.length ? ` you earned ${added.map(id=>`<@&${id}>`).join(", ")}.` : "";
+        const first = leveledUp ? before+1 : after;
+        for (let level=first;level<=after;level++) {
+          const text = leveledUp ? levelAnnouncement(g,m,level,total) : `<@${m.author.id}>`;
+          try {
+            await m.channel.send({content:(text+(level===after?bonus:"")).slice(0,2000),allowedMentions:{parse:[]}});
+          } catch (e) { console.error("[level announcement]",e.code||e.name); }
         }
       }
     });
+    await Promise.all([reward,delivery]);
   };

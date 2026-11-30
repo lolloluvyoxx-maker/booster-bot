@@ -163,3 +163,28 @@ test("a slow Discord reward does not stop PostgreSQL chat awards for other membe
   assert.ok(store.data.guilds["1"].xp["2"].total>99);
   assert.equal(Object.keys(store.data.guilds["1"].xp).length,101);
 });
+
+test("configured announcements commit with XP, survive restart, and acknowledge one at a time", {
+  skip: !process.env.TEST_DATABASE_URL,
+}, async t => {
+  const base=process.env.TEST_DATABASE_URL, admin=new Client({connectionString:base});
+  await admin.connect();
+  const schema="bot_level_outbox_"+process.pid;
+  await admin.query("CREATE SCHEMA "+schema);
+  const url=new URL(base); url.searchParams.set("options","-c search_path="+schema);
+  let db;
+  t.after(async()=>{await db?.close();await admin.query("DROP SCHEMA "+schema+" CASCADE");await admin.end();});
+  db=await openPostgres(url.href,()=>({guilds:{},afk:{}}));
+  const entry=(id)=>({id,channelId:"42",content:"reached level "+id});
+  await assert.rejects(db.award("91","92",500,60000,()=>{throw Error("cannot enqueue");}),/cannot enqueue/);
+  assert.equal(await db.rank("91","92"),0);
+  const expected=[1,2,3].map(n=>entry(String(n)));
+  await db.award("91","92",500,60000,()=>expected);
+  assert.equal(await db.award("91","92",500,60000,()=>assert.fail()),null);
+  await db.close();db=null;
+  db=await openPostgres(url.href,()=>assert.fail());
+  assert.equal(db.data.guilds["91"].xp["92"].total,500);
+  assert.deepEqual(await db.pendingLevelAnnouncements("91"),expected);
+  await db.acknowledgeLevelAnnouncement("91","1");
+  assert.deepEqual(await db.pendingLevelAnnouncements("91"),expected.slice(1));
+});

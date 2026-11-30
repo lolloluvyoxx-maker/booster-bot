@@ -813,3 +813,33 @@ test("a level-up remains announced when an import replaces its record while role
     assert.match(announcements[0].content,/level \*\*2\*\*/);
   } finally {release();await retry;}
 });
+
+test("20 members each get every crossed level in the configured channel, with no fallback on failure", async t => {
+  const {deliverLevelAnnouncements}=require("../index");
+  const f=fixture(), dest="100000000000000050", posted=[], fallback=[];
+  f.cfg.leveling=true; f.cfg.levelChannel=dest; f.cfg.xpPolicy={min:500,max:500};
+  let available=false;
+  const now=Date.now(), clock=t.mock.method(Date,"now",()=>now);
+  f.guild.channels.cache.set(dest,{isSendable:()=>true,send:async p=>{
+    if(!available)throw Object.assign(Error("denied"),{code:50013});
+    posted.push(p);
+  }});
+  const chat=client.listeners("messageCreate")[0];
+  const authors=Array.from({length:20},(_,i)=>"2000000000000000"+String(i).padStart(2,"0"));
+  await Promise.all(authors.map(id=>chat({...f.msg,author:{id,username:"test"},content:"ordinary chat",
+    channel:{id:CHAN,send:async p=>fallback.push(p)}})));
+  assert.ok(authors.every(id=>f.cfg.xp[id]?.total===500));
+  assert.equal(posted.length,0);assert.equal(fallback.length,0);
+  const saved=JSON.parse(fs.readFileSync(process.env.CONFIG_PATH,"utf8"));
+  assert.equal(saved.guilds[f.guild.id].pendingLevelAnnouncements.length,60);
+  available=true;
+  clock.mock.mockImplementation(()=>now+16000);
+  await deliverLevelAnnouncements(f.guild);
+  await deliverLevelAnnouncements(f.guild);
+  for(const id of authors) {
+    const own=posted.filter(p=>p.content.startsWith("<@"+id+">"));
+    assert.deepEqual(own.map(p=>Number(p.content.match(/\*\*(\d+)\*\*/)[1])),[1,2,3]);
+  }
+  assert.equal(posted.length,60);
+  assert.equal(new Set(posted.map(p=>p.nonce)).size,60);
+});
