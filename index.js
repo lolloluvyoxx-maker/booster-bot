@@ -79,6 +79,15 @@ function flush() {
   return pendingFlush;
 }
 
+async function durable() {
+  do { if (!await flush()) throw new Error("Storage write failed"); } while (dirty);
+}
+const xpJobs = new Map();
+function withXpGuild(id, action) {
+  const job = (xpJobs.get(id) || Promise.resolve()).catch(()=>{}).then(action);
+  xpJobs.set(id,job);
+  return job.finally(()=>{ if(xpJobs.get(id)===job) xpJobs.delete(id); });
+}
 async function commitXp(id, state, next) {
   const failure = () => new LevelSyncError("Couldn't save the XP database. No sync changes were applied; check storage and try again.");
   const old = state.xp;
@@ -96,7 +105,7 @@ async function commitXp(id, state, next) {
       const current = live[uid];
       const total = current?.total ?? 0;
       return [uid, { ...xp, ...current, total: Math.max(xp.total, total),
-        syncedRewardLevel: Math.max(xp.syncedRewardLevel, current?.syncedRewardLevel ?? 0) }, current, total];
+        syncedRewardLevel: Math.max(xp.syncedRewardLevel ?? 0, current?.syncedRewardLevel ?? 0) }, current, total];
     });
     try {
       await postgres.write({ ...db, guilds: { ...db.guilds, [id]: { ...state, xp: {
@@ -107,7 +116,7 @@ async function commitXp(id, state, next) {
       const current = state.xp[uid];
       if ((!current && (previous || live !== state.xp)) || (current && current.total < total)) continue;
       state.xp[uid] = { ...xp, ...current, total: Math.max(xp.total, current?.total ?? 0),
-        syncedRewardLevel: Math.max(xp.syncedRewardLevel, current?.syncedRewardLevel ?? 0) };
+        syncedRewardLevel: Math.max(xp.syncedRewardLevel ?? 0, current?.syncedRewardLevel ?? 0) };
     }
     save(); // Persist any changes that arrived during the write.
   });
@@ -1254,7 +1263,11 @@ function minorCheck(text, dbg) {
 //  Commands
 // ---------------------------------------------------------------------
 const cmds = new Map();
-const def = (names, perm, fn) => { for (const n of [].concat(names)) cmds.set(n, { perm, fn, name: [].concat(names)[0] }); };
+const def = (names, perm, fn) => {
+  if (["addxp","setlevel","resetxp","lbread"].includes(names)) {
+    const handler=fn; fn=(m,a,p)=>withXpGuild(m.guild.id,async()=>{const v=await handler(m,a,p);await durable();return v});
+  }
+  for (const n of [].concat(names)) cmds.set(n, { perm, fn, name: [].concat(names)[0] }); };
 registerMusic(client, { def, card, err, usage });
 
 function commandCard(m, p, cat, row) {
@@ -1936,7 +1949,12 @@ async function runLevelSync(m, p, preview, source) {
             throw new LevelSyncError("Access to the source channel changed. No sync changes were saved.");
           }
           job.cancellable = false;
-          return commitXp(id, state, next);
+          const changes=Object.entries(next).filter(([uid,row])=>row!==state.xp[uid]);
+          return withXpGuild(id, () => {
+            const merged={...state.xp};
+            for(const [uid,row] of changes){const live=merged[uid]; merged[uid]={...row,...live,total:Math.max(row.total,live?.total??0),syncedRewardLevel:Math.max(row.syncedRewardLevel??0,live?.syncedRewardLevel??0)};}
+            return commitXp(id,state,merged);
+          });
         },
       });
     } catch (e) {
@@ -2236,8 +2254,14 @@ def("lbread", P.ManageGuild, async (m, a, p) => {
   }
   if (!rows.size) return info(m, skipped.length ? `no XP to import; ${skipped.length} invalid, ambiguous, or conflicting rows` : "no members with a level role and missing XP");
   if (apply) {
-    for (const [id, r] of rows) xpOf(g, id).total = r.total;
-    save();
+    const next = {...g.xp};
+    for (const [id,r] of rows) {
+      const old=g.xp[id], total=xpTotal(old?.total ?? 0);
+      if (total===null) return err(m,"invalid stored XP; import cancelled");
+      r.total=Math.max(total,r.total);
+      if (r.total>total || !old) next[id]={last:0,...old,total:r.total};
+    }
+    await commitXp(m.guild.id,g,next);
   }
   const entries = [...rows.values()];
   const details = entries.slice(0, 5).map(({ mem, total, held, estimated }) => ({
@@ -3225,7 +3249,7 @@ async function reconcileBoosters(guild, cfg, mode) {
         return {candidate:true, kick:() => dest.kick("Booster sweep: verified no active boost after grace period")};
       };
       const report = await guardedSweep({ids:members.keys(), inspect, valid:safe, state,
-        persist:async () => { G(guild.id).boosterState = state; save(); if (!await flush()) throw new Error("sweep storage unavailable"); },
+        persist:async () => { G(guild.id).boosterState = state; save(); await durable(); },
         alert:async text => { const ch = guild.channels.cache.get(cfg.logChannel || G(guild.id).modlog);
           if (ch) await ch.send({content:text, allowedMentions:{parse:[]}}); else console.warn("[booster breaker]",guild.id,text); },
         dry: mode === "preview", graceMs:(cfg.graceHours ?? 24)*3600000, population:members.size, source:guild.id, target:pg.id });
@@ -3683,17 +3707,27 @@ client.on("messageCreate", async (m) => {
 
   // Only ordinary user messages may earn XP (after Safety and command dispatch).
   if (g.leveling && !m.system && !m.webhookId && (m.content.trim() || m.attachments?.size || m.stickers?.size)) {
+    return withXpGuild(m.guild.id,async()=>{
     const u = xpOf(g, m.author.id);
     const now = Date.now();
     if (xpWait(g, u, now)) return;
     const previous = xpTotal(u.total);
     if (previous === null) return; // preserve unreadable stored progress for manual recovery
-    u.last = now;
     const before = levelOf(previous).level;
-    const total = Math.min(Number.MAX_SAFE_INTEGER, previous + 15 + Math.floor(Math.random() * 11));
-    u.total = total;
+    const amount=15+Math.floor(Math.random()*11);
+    if (postgres) {
+      const accepted=await queueDb(async()=>{
+        const row=await postgres.award(m.guild.id,m.author.id,amount,xpCooldown(g)*1000);
+        if(row) Object.assign(u,{total:row.total,last:row.last});return !!row;
+      });
+      if (!accepted) return;
+    } else {
+      const last=u.last;
+      u.last=now;u.total=Math.min(Number.MAX_SAFE_INTEGER,previous+amount);save();
+      if (!flushFile()) {u.total=previous;u.last=last;throw new Error("Could not save XP");}
+    }
+    const total=u.total;
     const { level: after } = levelOf(total);
-    save();
     const leveledUp = after > before;
     if (leveledUp || u.rewardRetry) {
       const alreadyEarned = Math.min(u.syncedRewardLevel ?? 0, before);
@@ -3715,6 +3749,7 @@ client.on("messageCreate", async (m) => {
         if (ch !== m.channel) await m.channel.send(payload).catch(() => {});
       }
     }
+    });
   }
 });
 
@@ -3932,17 +3967,29 @@ if (require.main === module) {
   process.on("uncaughtException", (e) => console.error("[uncaughtException]", e?.message || e));
   async function start() {
     if (process.env.DATABASE_URL) {
-      postgres = await openPostgres(process.env.DATABASE_URL, readFileDb);
+      postgres = await openPostgres(process.env.DATABASE_URL, readFileDb,{onLost:()=>{client.destroy();process.exit(1)}});
       db = normalizeDb(postgres.data);
       console.log("[db] PostgreSQL storage active");
     }
     const timer = setInterval(flush, 5000);
     let stopping = false;
+    const inflight = new Set();
+    for(const event of ["messageCreate","guildMemberAdd","guildMemberRemove","guildMemberUpdate","guildMemberAvailable","interactionCreate"]){
+      for(const handler of client.listeners(event)){
+        client.off(event,handler);
+        client.on(event,(...args)=>{
+          if(stopping)return;
+          const job=Promise.resolve().then(()=>handler(...args));
+          inflight.add(job);job.catch(e=>console.error("[event]",event,e.code||e.name)).finally(()=>inflight.delete(job));
+        });
+      }
+    }
     for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, async () => {
       if (stopping) return;
       stopping = true;
       clearInterval(timer);
       client.destroy();
+      await Promise.allSettled([...inflight,...xpJobs.values(),...boostUpdates.values()]);
       await dbTail;
       await flush();
       const saved = await flush();

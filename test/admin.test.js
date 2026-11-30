@@ -1,3 +1,7 @@
+const fs = require("node:fs"), os = require("node:os"), path = require("node:path");
+const adminDir=fs.mkdtempSync(path.join(os.tmpdir(),"booster-admin-"));
+process.env.CONFIG_PATH=path.join(adminDir,"config.json");
+process.on("exit",()=>fs.rmSync(adminDir,{recursive:true,force:true}));
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { AuditLogEvent: AL, ChannelType, Collection, PermissionFlagsBits: P } = require("discord.js");
@@ -137,6 +141,9 @@ test("XP preview never writes, apply rejects conflicts and exports actual level 
   f.source({ content: "Nina | level 2" });
   await f.run("lbread", "apply");
   assert.equal(f.cfg.xp[NINA].total, cumulative(3));
+  f.source({content:`<@${ALEX}> | total XP 1`});
+  await f.run("lbread","apply");
+  assert.equal(f.cfg.xp[ALEX].total,cumulative(2)+30);
   await f.run("lbread", "export");
   const csv = f.replies.at(-1).files[0].attachment.toString();
   assert.ok(csv.includes(`"${NINA}","Nina","${cumulative(3)}","3","Gold","3"`));
@@ -492,4 +499,12 @@ test("confirmed and preview sweeps reject an incomplete nonempty roster", async 
   const guild = { id: "123", memberCount: 2, client: { rest: { get: async () =>
     calls++ ? [] : [{user:{id:ALEX},roles:[],premium_since:null}] } } };
   await assert.rejects(listBoostMembers(guild), /incomplete/i);
+});
+
+test("100 concurrent chat handlers produce one award inside cooldown", async ()=>{
+  const f=fixture();f.cfg.leveling=true;
+  const chat=client.listeners("messageCreate")[0];
+  await Promise.all(Array.from({length:100},()=>chat({...f.msg,content:"same member writing"})));
+  const xp=f.cfg.xp[ALEX];assert.ok(xp.total>=15 && xp.total<=25);
+  assert.equal(JSON.parse(fs.readFileSync(process.env.CONFIG_PATH)).guilds[f.guild.id].xp[ALEX].total,xp.total);
 });
