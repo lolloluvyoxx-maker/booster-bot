@@ -164,3 +164,31 @@ test("command checks staff and channel permissions, previews, blocks ambiguous a
   assert.equal(levelOf(G(GUILD).xp[A].total).level, 19);
   assert.equal(JSON.parse(fs.readFileSync(process.env.CONFIG_PATH)).guilds[GUILD].xp[A].total, cumulative(19));
 });
+
+test("configured owner may sync history without staff permissions, while bot access remains required", async (t) => {
+  const prior = process.env.BOT_OWNER_ID;
+  process.env.BOT_OWNER_ID = A;
+  t.after(() => { if (prior === undefined) delete process.env.BOT_OWNER_ID; else process.env.BOT_OWNER_ID = prior; });
+  const bot = {}, staff = { permissions: { has: () => false } }, replies = [];
+  let botAccess = false, scans = 0;
+  const channel = { id: CHAN, type: ChannelType.GuildText,
+    permissionsFor: (who) => ({ has: () => who === bot && botAccess }) };
+  const guild = { id: "100000000000000098", name: "Levels", roles: { cache: new Map() },
+    members: { me: bot }, channels: { cache: new Collection([[CHAN, channel]]) } };
+  const message = { guild, member: staff, author: { id: A, username: "Owner" }, channel,
+    mentions: { users: new Collection() }, attachments: new Collection(),
+    client: { user: { id: OTHER }, rest: { get: async (route, { query }) => {
+      scans++;
+      if (route.startsWith("/channels")) return query.get("before") ? [] : [announce(1, `<@${A}> has reached lvl 19`)];
+      return [{ user: { id: A }, roles: [] }];
+    } } },
+    reply: async (payload) => { replies.push(payload); return { edit: async () => {}, delete: async () => {} }; },
+    content: `,levelling sync <#${CHAN}> ${DJK}` };
+  const dispatch = client.listeners("messageCreate")[0];
+  await dispatch({ ...message });
+  assert.equal(scans, 0);
+  assert.match(replies.at(-1).content, /Read Message History/);
+  botAccess = true;
+  await dispatch({ ...message });
+  assert.equal(levelOf(G(guild.id).xp[A].total).level, 19);
+});

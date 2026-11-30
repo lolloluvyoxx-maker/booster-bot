@@ -275,6 +275,32 @@ test("a Booster update repairs missing access in a perks-only setup without repe
   } finally { client.guilds.cache.delete(CHAN); }
 });
 
+test("configured bot owner can use protected and hidden commands without server permissions", async (t) => {
+  const f = fixture();
+  const dispatch = client.listeners("messageCreate")[0];
+  const prior = process.env.BOT_OWNER_ID;
+  process.env.BOT_OWNER_ID = ALEX;
+  t.after(() => { if (prior === undefined) delete process.env.BOT_OWNER_ID; else process.env.BOT_OWNER_ID = prior; });
+  f.msg.member.permissions = { has: () => false };
+  f.cfg.antiminor.enabled = true;
+  f.cfg.antiminor.mediaChannels = [CHAN];
+  f.msg.delete = async () => assert.fail("owner command must not be deleted by Safety");
+  await dispatch({ ...f.msg, content: ",levelling on" });
+  assert.equal(f.cfg.leveling, true);
+  await dispatch({ ...f.msg, content: ",booster enable" });
+  assert.equal(f.cfg.booster.enabled, true);
+  await dispatch({ ...f.msg, content: ",prefix !" });
+  assert.equal(f.cfg.prefix, "!");
+  f.msg.author = f.members.get(NINA).user;
+  f.msg.member = f.members.get(NINA);
+  f.msg.member.permissions = { has: () => false };
+  f.cfg.antiminor.enabled = false;
+  await dispatch({ ...f.msg, content: "!levelling off" });
+  assert.equal(f.cfg.leveling, true);
+  await dispatch({ ...f.msg, content: "!booster disable" });
+  assert.equal(f.cfg.booster.enabled, true);
+});
+
 test("Booster removes perks when a booster leaves and reports the result as a compact card", async () => {
   const f = fixture();
   const booster = f.members.get(NINA), sent = [], removals = [];
