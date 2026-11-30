@@ -115,3 +115,51 @@ test(
     );
   },
 );
+
+test("a slow Discord reward does not stop PostgreSQL chat awards for other members", {
+  skip: !process.env.TEST_DATABASE_URL,
+}, async t => {
+  const admin = new Client({connectionString:process.env.TEST_DATABASE_URL});
+  await admin.connect();
+  const schema = "bot_chat_" + process.pid;
+  await admin.query("CREATE SCHEMA " + schema);
+  const url = new URL(process.env.TEST_DATABASE_URL);
+  url.searchParams.set("options", "-c search_path=" + schema);
+  let store;
+  t.after(async () => { await store?.close(); await admin.query("DROP SCHEMA " + schema + " CASCADE"); await admin.end(); });
+  const g = {xp:{"2":{total:99,last:0}},levelRewards:{1:"100"},levelMessage:"{user} reached {level}"};
+  store = await openPostgres(url.href, () => ({guilds:{"1":g},afk:{}}));
+  const state = store.data.guilds["1"];
+  const jobs = new Map();
+  const serialize = (key,fn) => {
+    const work=(jobs.get(key)||Promise.resolve()).catch(()=>{}).then(fn);
+    jobs.set(key,work);
+    return work.finally(()=>{if(jobs.get(key)===work)jobs.delete(key);});
+  };
+  let started,release; const hit=new Promise(r=>started=r), gate=new Promise(r=>release=r);
+  const levels=require("../levelling");
+  const award=require("../chat-xp")({
+    withXpGuild:(id,fn)=>serialize("g:"+id,fn),
+    withRewardMember:(id,uid,fn)=>serialize("r:"+id+":"+uid,fn),
+    ...levels, getPostgres:()=>store, queueDb:fn=>fn(),save:()=>{},getDb:()=>({}),
+    fileEntry:()=>{},flushFile:()=>true,
+    applyRewards:async()=>{started();await gate;return {added:[],failed:false};},
+    levelAnnouncement:()=>"",
+  });
+  const message=id=>({guild:{id:"1",channels:{cache:new Map()}},author:{id,bot:false},
+    content:"a distinct ordinary message",channel:{id:"4",send:async()=>{}},member:{roles:{cache:new Map()}}});
+  const first=award(message("2"),state);
+  await hit;
+  const awards=Promise.all(Array.from({length:100},(_,i)=>award(message(String(i+10)),state)));
+  try {
+    let timer;
+    await Promise.race([awards, new Promise(resolve=>{timer=setTimeout(resolve,5000);})]);
+    clearTimeout(timer);
+    const result=await admin.query("SELECT count(*)::int AS n FROM "+schema+".member_xp WHERE guild_id='1' AND user_id<>'2' AND total BETWEEN 15 AND 25");
+    assert.equal(result.rows[0].n,100);
+  } finally {release();await first;await awards;}
+  await store.close();store=null;
+  store=await openPostgres(url.href,()=>assert.fail());
+  assert.ok(store.data.guilds["1"].xp["2"].total>99);
+  assert.equal(Object.keys(store.data.guilds["1"].xp).length,101);
+});

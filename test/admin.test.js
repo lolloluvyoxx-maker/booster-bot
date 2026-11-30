@@ -655,3 +655,161 @@ test("fresh boost seen on a cache miss sends thanks; longstanding boost discover
   }
   assert.deepEqual(seen, [NINA]);
 });
+
+test("delayed level reward cannot block another member's XP", async () => {
+  const f=fixture(), first=f.members.get(ALEX), second=f.members.get(NINA);
+  f.cfg.leveling=true; f.cfg.levelRewards={1:ROLE}; f.cfg.xp[ALEX]={total:99,last:0};
+  let release, started;
+  const gate=new Promise(r=>release=r), hit=new Promise(r=>started=r);
+  first.roles.add=async id=>{started();await gate;first.roles.cache.set(id,{});};
+  const chat=client.listeners("messageCreate")[0];
+  const pending=chat({...f.msg, content:"first member", member:first, author:first.user, channel:{...f.msg.channel,send:async()=>{}}});
+  await hit;
+  try {
+    const other=chat({...f.msg, content:"other member", member:second, author:second.user});
+    await new Promise(setImmediate);
+    assert.ok(f.cfg.xp[NINA]?.total>=15,"second member earns XP while role call is pending");
+    await other;
+  } finally {release();await pending;}
+});
+
+test("delayed level announcement cannot block other members", async () => {
+  const f=fixture(); f.cfg.leveling=true;f.cfg.xp[ALEX]={total:99,last:0};
+  let release, started;
+  const gate=new Promise(r=>release=r),hit=new Promise(r=>started=r);
+  const chat=client.listeners("messageCreate")[0];
+  const pending=chat({...f.msg,content:"first",channel:{...f.msg.channel,send:async()=>{started();await gate;}}});
+  await hit;
+  try {
+    const other=chat({...f.msg,content:"second",member:f.members.get(NINA),author:f.members.get(NINA).user});
+    await new Promise(setImmediate);
+    assert.ok(f.cfg.xp[NINA]?.total>=15,"second member earns XP while announcement is pending");
+    await other;
+  } finally {release();await pending;}
+});
+
+test("delayed scheduled role lookup cannot block chat XP",async()=>{
+  const f=fixture(); f.cfg.leveling=true; f.cfg.levelRewards={1:ROLE};f.cfg.xp[ALEX]={total:100,last:0};
+  f.guild.members.cache.delete(ALEX);
+  let release,started;
+  const gate=new Promise(r=>release=r),hit=new Promise(r=>started=r);
+  f.guild.members.fetch=async()=>{started();await gate;return null;};
+  const pending=require("../index").reconcileRewards(f.guild);
+  await hit;
+  try {
+    const chat=client.listeners("messageCreate")[0];
+    const other=chat({...f.msg,content:"second",member:f.members.get(NINA),author:f.members.get(NINA).user});
+    await new Promise(setImmediate);
+    assert.ok(f.cfg.xp[NINA]?.total>=15,"chat XP must not wait for reconciliation");
+    await other;
+  } finally {release();await pending;}
+});
+
+test("delayed manual member lookup cannot block chat XP",async()=>{
+  const f=fixture();f.cfg.leveling=true;
+  let release,started;
+  const gate=new Promise(r=>release=r),hit=new Promise(r=>started=r);
+  f.guild.members.fetch=async()=>{started();await gate;return null;};
+  const manual=f.run("addxp", ALEX, "50");
+  await hit;
+  try {
+    const chat=client.listeners("messageCreate")[0];
+    const other=chat({...f.msg,content:"other",member:f.members.get(NINA),author:f.members.get(NINA).user});
+    await new Promise(setImmediate);
+    assert.ok(f.cfg.xp[NINA]?.total>=15,"chat XP must not wait for manual command");
+    await other;
+  } finally {release();await manual;}
+});
+
+test("same member continues gaining XP while a reward request waits", async t => {
+  const f=fixture(), first=f.members.get(ALEX);
+  f.cfg.leveling=true;f.cfg.levelRewards={1:ROLE};f.cfg.xp[ALEX]={total:99,last:0};
+  let release,started;const gate=new Promise(r=>release=r),hit=new Promise(r=>started=r);
+  first.roles.add=async id=>{started();await gate;first.roles.cache.set(id,{});};
+  const now=Date.now(),clock=t.mock.method(Date,"now",()=>now);
+  const chat=client.listeners("messageCreate")[0];
+  const pending=chat({...f.msg,content:"first message",channel:{...f.msg.channel,send:async()=>{}}});
+  await hit;
+  try {
+    const old=f.cfg.xp[ALEX].total;
+    clock.mock.mockImplementation(()=>now+60000);
+    const next=chat({...f.msg,content:"different message",channel:{...f.msg.channel,send:async()=>{}}});
+    await new Promise(setImmediate);
+    assert.ok(f.cfg.xp[ALEX].total>old);
+    release();await Promise.all([pending,next]);
+    assert.ok(first.roles.cache.has(ROLE));
+  } finally {release();await pending;}
+});
+
+test("role retries and manual XP changes stay ordered for the same member", async () => {
+  const f=fixture(), member=f.members.get(NINA); f.cfg.leveling=true;
+  f.cfg.levelRewards={1:ROLE};f.cfg.xp[NINA]={total:100,last:0,rewardRetry:"reconcile"};
+  let release,started;const gate=new Promise(r=>release=r),hit=new Promise(r=>started=r);
+  member.roles.add=async id=>{started();await gate;member.roles.cache.set(id,{});};
+  member.roles.remove=async id=>member.roles.cache.delete(id);
+  const retry=require("../index").reconcileRewards(f.guild);
+  await hit;
+  try {
+    const manual=f.run("setlevel",NINA,"0");
+    await new Promise(setImmediate);
+    assert.equal(f.cfg.xp[NINA].total,100);
+    release();await Promise.all([retry,manual]);
+    assert.equal(f.cfg.xp[NINA].total,0);
+    assert.equal(member.roles.cache.has(ROLE),false);
+  } finally {release();await retry;}
+});
+
+test("import waits for Discord without blocking chat and preserves XP earned during its scan",async()=>{
+  const f=fixture();f.cfg.leveling=true;
+  f.source({content:`<@${NINA}> | total XP 1`});
+  let release,started;const gate=new Promise(r=>release=r),hit=new Promise(r=>started=r);
+  f.guild.members.fetch=async()=>{started();await gate;return f.members;};
+  const importing=f.run("lbread","apply");
+  await hit;
+  try {
+    const member=f.members.get(NINA),chat=client.listeners("messageCreate")[0];
+    await chat({...f.msg,content:"new chat",author:member.user,member});
+    const earned=f.cfg.xp[NINA].total;
+    assert.ok(earned>=15);
+    release();await importing;
+    assert.equal(f.cfg.xp[NINA].total,earned);
+  } finally {release();await importing;}
+});
+
+test("failed role delivery remains retryable if an import replaces the XP record during the request",async()=>{
+  const f=fixture(), member=f.members.get(ALEX);
+  f.cfg.leveling=true;f.cfg.levelRewards={1:ROLE};f.cfg.xp[ALEX]={total:99,last:0};
+  let release,started;const gate=new Promise(r=>release=r),hit=new Promise(r=>started=r);
+  member.roles.add=async()=>{started();await gate;throw Object.assign(Error("denied"),{code:50013});};
+  const chat=client.listeners("messageCreate")[0];
+  const pending=chat({...f.msg,content:"chat",channel:{...f.msg.channel,send:async()=>{}}});
+  await hit;
+  try {
+    f.source({content:`<@${ALEX}> | total XP 500`});
+    await f.run("lbread","apply");
+    assert.equal(f.cfg.xp[ALEX].total,500);
+    release();await pending;
+    assert.ok(f.cfg.xp[ALEX].rewardRetry);
+  } finally {release();await pending;}
+});
+
+test("a level-up remains announced when an import replaces its record while roles are queued",async()=>{
+  const f=fixture(),member=f.members.get(ALEX),announcements=[];
+  f.cfg.leveling=true;f.cfg.levelRewards={1:ROLE};f.cfg.xp[ALEX]={total:250,last:0,rewardRetry:"reconcile"};
+  let release,started;const gate=new Promise(r=>release=r),hit=new Promise(r=>started=r);
+  member.roles.add=async id=>{started();await gate;member.roles.cache.set(id,{});};
+  const retry=require("../index").reconcileRewards(f.guild);
+  await hit;
+  try {
+    const chat=client.listeners("messageCreate")[0];
+    const award=chat({...f.msg,content:"new level",channel:{...f.msg.channel,send:async p=>announcements.push(p)}});
+    await new Promise(setImmediate);
+    assert.ok(f.cfg.xp[ALEX].total>=255);
+    f.source({content:`<@${ALEX}> | total XP 500`});
+    await f.run("lbread","apply");
+    release();await Promise.all([retry,award]);
+    assert.equal(f.cfg.xp[ALEX].total,500);
+    assert.equal(announcements.length,1);
+    assert.match(announcements[0].content,/level \*\*2\*\*/);
+  } finally {release();await retry;}
+});
