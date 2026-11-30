@@ -12,7 +12,19 @@ The queue holds up to 50 upcoming tracks. Each track plays for up to 30 minutes.
 
 ### Hosting
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:70959a78d54268028cbd5fdc4b349df4e472797fc03c0549f84d7709b74621a9 -->
+
 Use Node.js 22.12 or newer and install FFmpeg so `ffmpeg` is on the process's PATH. Install dependencies with `npm ci`, set `TOKEN`, then run `npm start`. For Music, grant the bot **Connect** and **Speak** in the voice channel and **Attach Files** where it replies. The bot must be able to reach Discord's voice servers over UDP.
+
+### PostgreSQL and private backups
+
+On Railway, add a PostgreSQL service and set `DATABASE_URL` on the **bot service** to the PostgreSQL service variable (for a service named Postgres: `${{Postgres.DATABASE_URL}}`). Keep one bot replica. PostgreSQL is checked before the bot logs into Discord. On first boot it copies the bot's existing `config.json` (or `CONFIG_PATH`) if available. Once PostgreSQL has bot state, it takes precedence. Keep a copy of any old file and make it available on the first boot if it contains progress you need. Existing unrelated PostgreSQL tables are never imported or modified.
+
+Set `BOT_OWNER_ID` to your Discord user ID if you want to override the Discord application owner (or team owner). The commands are unlisted and work in DM with the comma prefix. `,db export` sends all bot data across all guilds, including AFK entries and extra persisted fields. It compresses large exports and sends numbered parts if needed. `,db read` reports counts for the live database, or reads a backup attached in DM without changing any data. It accepts JSON, gzip and up to 10 numbered parts attached together (128 MiB after decompression). Keep any larger backup parts together and reassemble them in numeric order for offline inspection.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Discord audio attachments work by default. To allow direct audio from a server you trust, set `MUSIC_AUDIO_HOSTS` to its exact hostname, or use a comma separated list. For example, `MUSIC_AUDIO_HOSTS=audio.example.com,media.example.org`. The hosts must serve the audio over HTTPS without redirects. Links to pages such as YouTube or Spotify and external playlists are unsupported.
 

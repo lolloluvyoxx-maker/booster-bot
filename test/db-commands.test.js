@@ -7,10 +7,12 @@ const { Collection } = require("discord.js");
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xx-db-test-"));
 process.env.CONFIG_PATH = path.join(dir, "config.json");
+process.env.BOT_OWNER_ID = "100000000000000019";
 after(() => fs.rmSync(dir, { force: true, recursive: true }));
 const guildId = "100000000000000011", other = "100000000000000012", owner = "100000000000000019";
 const key = guildId + "-" + owner;
 const state = {
+  futureData: { marker: "keep" },
   guilds: {
     [guildId]: { prefix: "!", xp: { [owner]: { total: 200, last: 7 } }, cases: [{ id: 1 }] },
     [other]: { xp: { private: { total: 1000 } } },
@@ -25,7 +27,7 @@ const dispatch = client.listeners("messageCreate")[0];
 function fixture() {
   const replies = [], dms = [];
   const message = {
-    guild: { id: guildId, ownerId: owner }, channel: { id: "123" },
+    guild: { id: guildId, ownerId: other }, channel: { id: "123" },
     author: { id: owner, send: async (payload) => { dms.push(payload); } },
     attachments: new Collection(), mentions: { users: new Collection() },
     reply: async (payload) => { replies.push(payload); },
@@ -34,44 +36,79 @@ function fixture() {
   return { dms, replies, message, run };
 }
 
-test("owner gets a guild-only export and inspection by DM without altering XP, AFK or storage", async (t) => {
+test("bot owner gets a complete export and inspection by DM without altering XP, AFK or storage", async (t) => {
   const f = fixture();
   await f.run("export");
   const file = f.dms[0].files[0];
   const exported = JSON.parse(file.attachment.toString());
-  assert.deepEqual(exported.data, { guild: state.guilds[guildId], afk: { [key]: state.afk[key] } });
+  assert.deepEqual(exported.data, state);
   assert.equal(f.replies[0].content, "Sent by DM.");
   assert.equal(f.replies[0].files, undefined);
   await f.run("read");
-  assert.match(f.dms[1].content, /AFK records: 1/);
+  assert.match(f.dms[1].content, /AFK records: 2/);
 
-  exported.data.guild.xp = {};
+  exported.data.guilds[guildId].xp = {};
   t.mock.method(global, "fetch", async () => new Response(JSON.stringify(exported)));
   f.message.attachments.set("file", { name: file.name, url: "https://cdn.discordapp.com/attachments/1/2/backup.json" });
-  await f.run("read");
-  assert.match(f.dms[2].content, /XP records: 0/);
+  await dispatch({ ...f.message, guild: null, content: ",db read" });
+  assert.match(f.dms[2].content, /XP records: 1/);
   assert.equal(G(guildId).xp[owner].total, 200);
   assert.equal(fs.readFileSync(process.env.CONFIG_PATH, "utf8"), original);
 });
 
-test("rejects non-owners and foreign backups; closed DMs never send data to the channel", async (t) => {
+test("rejects guild owners and handles invalid backups; closed DMs never send data to the channel", async (t) => {
   const f = fixture();
   f.message.author.id = other;
   await f.run("export");
-  assert.match(f.replies.at(-1).content, /Only the server owner/);
+  assert.match(f.replies.at(-1).content, /Only the bot owner/);
   assert.equal(f.dms.length, 0);
 
   f.message.author.id = owner;
   f.message.attachments.set("file", { name: "backup.json", url: "https://cdn.discordapp.com/attachments/1/2/backup.json" });
   t.mock.method(global, "fetch", async () => new Response(JSON.stringify({
-    schemaVersion: 1, guildId: other, exportedAt: new Date().toISOString(), data: { guild: {}, afk: {} },
+    schemaVersion: 2, data: { guilds: [], afk: {} },
   })));
   await f.run("read");
+  assert.match(f.replies.at(-1).content, /Inspect backups in a DM/);
+  await dispatch({ ...f.message, guild: null, content: ",db read" });
   assert.match(f.replies.at(-1).content, /Couldn't read/);
   assert.equal(f.dms.length, 0);
 
   f.message.author.send = async () => { throw new Error("DMs closed"); };
   await f.run("export");
-  assert.match(f.replies.at(-1).content, /Couldn't send a private message/);
+  assert.match(f.replies.at(-1).content, /Couldn't complete DM delivery/);
   assert.ok(f.replies.every((reply) => !reply.files));
+});
+
+test("large exports are compressed without dropping records and can be read back in DM", async (t) => {
+  const f = fixture();
+  const guild = G(guildId);
+  guild.large = "A".repeat(8 * 1024 * 1024);
+  t.after(() => delete guild.large);
+  await f.run("export");
+  const file = f.dms[0].files[0];
+  assert.equal(file.name, "xx-db.json.gz");
+  const { gunzipSync } = require("node:zlib");
+  const decoded = JSON.parse(gunzipSync(file.attachment));
+  assert.equal(decoded.data.guilds[guildId].large, guild.large);
+  assert.deepEqual(decoded.data.guilds[other], state.guilds[other]);
+  t.mock.method(global, "fetch", async () => new Response(file.attachment));
+  f.message.attachments.set("file", { name: file.name, url: "https://cdn.discordapp.com/attachments/1/2/backup.json.gz" });
+  await dispatch({ ...f.message, guild: null, content: ",db read" });
+  assert.match(f.dms[1].content, /Servers: 2/);
+});
+
+test("looks up application ownership when the gateway has not populated it", async (t) => {
+  const f = fixture();
+  const configured = process.env.BOT_OWNER_ID;
+  delete process.env.BOT_OWNER_ID;
+  t.after(() => { process.env.BOT_OWNER_ID = configured; });
+  let requests = 0;
+  f.message.client = { application: { fetch: async () => {
+    requests++;
+    return { owner: { ownerId: owner, id: other } };
+  } } };
+  await f.run("read");
+  assert.equal(requests, 1);
+  assert.equal(f.dms.length, 1);
 });
