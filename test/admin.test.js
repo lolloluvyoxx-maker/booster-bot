@@ -843,3 +843,28 @@ test("20 members each get every crossed level in the configured channel, with no
   assert.equal(posted.length,60);
   assert.equal(new Set(posted.map(p=>p.nonce)).size,60);
 });
+
+test("a rejected individual announcement stays queued without holding up later members", async t => {
+  const {deliverLevelAnnouncements}=require("../index");
+  const f=fixture(), dest="100000000000000051", sent=[];
+  const now=Date.now(), clock=t.mock.method(Date,"now",()=>now);
+  f.cfg.levelChannel=dest;
+  f.cfg.pendingLevelAnnouncements=[
+    {id:"first",channelId:dest,content:"first level up"},
+    {id:"second",channelId:dest,content:"second level up"},
+  ];
+  let valid=false;
+  f.guild.channels.cache.set(dest,{isSendable:()=>true,send:async p=>{
+    if(p.nonce==="first" && !valid)throw Object.assign(Error("invalid form"),{code:50035});
+    sent.push(p.nonce);
+  }});
+  await deliverLevelAnnouncements(f.guild);
+  assert.deepEqual(sent,["second"]);
+  assert.deepEqual(f.cfg.pendingLevelAnnouncements.map(e=>e.id),["first"]);
+  const saved=JSON.parse(fs.readFileSync(process.env.CONFIG_PATH,"utf8"));
+  assert.ok(saved.guilds[f.guild.id].pendingLevelAnnouncements[0].retryAt>now);
+  valid=true;
+  clock.mock.mockImplementation(()=>now+360000);
+  await deliverLevelAnnouncements(f.guild);
+  assert.deepEqual(sent,["second","first"]);
+});

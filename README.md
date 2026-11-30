@@ -133,7 +133,14 @@ Existing installations continue periodic role reconciliation until explicitly op
 <!-- coderabbit-ai-generated-section:v1:60bc79e8381d95d6608a3461865ca68bbeedffd1b1ab0c03f1adc85a1a4f3df0 -->
 
 - Level L costs **5L² + 50L + 100 XP** to reach L+1. Defaults: 15–25 XP per ordinary message, once every 60 seconds; consecutive copies of the last awarded text within 120 seconds do not earn XP. Bot, webhook, system and recognized command messages are excluded. The duplicate digest is held in a bounded memory cache; the PostgreSQL cooldown survives restarts.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:c50724b079ebccb5541ba616c211569c380230463483d7c6d3692da699a5a0f6 -->
+
 - Set a dedicated announcement channel with `,levelchannel #levels`. Every level crossed by a chat XP award gets its own message. When a channel is configured, pending messages are saved with XP and retried there instead of being posted in chat. If the channel is deleted or the bot loses permission, fix the permissions or set a new channel to resume delivery. The default chat destination (or `,levelchannel here`) still sends to the originating channel without a persistent retry queue. Sync and imports do not generate chat level-up announcements.
+- A rejected payload (invalid content or Discord AutoMod) remains in the queue and is retried after five minutes. Other announcements can be sent meanwhile. Channel-wide errors, including lost permissions, pause the delivery loop and are retried separately. The logs distinguish `[level announcement deferred]` (individual payload) from `[level announcement pending]` (delivery interrupted).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 - `,levelling cooldown <5–300>`; `,levelling config range <min> <max>` (1–1000); `config length <1–1000>`; `config duplicate <0–3600>` seconds; `config exclude channel|role <ID> on|off`; `config multiplier channel|role <ID> <0.1–10>` or `config multiplier boost <0.1–10>`. Use the full `,levelling config` prefix for each. Highest matching role multiplier × channel multiplier × booster multiplier; round once, minimum 1 XP.

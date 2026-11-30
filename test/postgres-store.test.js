@@ -176,15 +176,39 @@ test("configured announcements commit with XP, survive restart, and acknowledge 
   t.after(async()=>{await db?.close();await admin.query("DROP SCHEMA "+schema+" CASCADE");await admin.end();});
   db=await openPostgres(url.href,()=>({guilds:{},afk:{}}));
   const entry=(id)=>({id,channelId:"42",content:"reached level "+id});
-  await assert.rejects(db.award("91","92",500,60000,()=>{throw Error("cannot enqueue");}),/cannot enqueue/);
+  await assert.rejects(db.award("91","92",500,60000,[entry("1"),entry("1")]),{code:"23505"});
   assert.equal(await db.rank("91","92"),0);
   const expected=[1,2,3].map(n=>entry(String(n)));
-  await db.award("91","92",500,60000,()=>expected);
-  assert.equal(await db.award("91","92",500,60000,()=>assert.fail()),null);
+  await db.award("91","92",500,60000,expected,0);
+  assert.equal(await db.award("91","92",500,60000,[entry("unexpected")],500),null);
+  assert.equal((await db.history("91","92"))[0].source,"chat");
+  assert.equal((await db.history("91","92"))[0].actor,"92");
+  const now=Date.now();
+  await db.deferLevelAnnouncement("91","1",now+300000);
   await db.close();db=null;
   db=await openPostgres(url.href,()=>assert.fail());
   assert.equal(db.data.guilds["91"].xp["92"].total,500);
-  assert.deepEqual(await db.pendingLevelAnnouncements("91"),expected);
-  await db.acknowledgeLevelAnnouncement("91","1");
-  assert.deepEqual(await db.pendingLevelAnnouncements("91"),expected.slice(1));
+  assert.deepEqual(await db.pendingLevelAnnouncements("91",now),expected.slice(1));
+  await db.acknowledgeLevelAnnouncement("91","2");
+  assert.deepEqual(await db.pendingLevelAnnouncements("91",now+360000),[expected[0],expected[2]]);
+
+  // A real row lock stalls the XP writer. Delivery still uses its own connections.
+  await admin.query("BEGIN");
+  let pendingAward;
+  try {
+    await admin.query("SELECT 1 FROM "+schema+".member_xp WHERE guild_id='91' AND user_id='92' FOR UPDATE");
+    pendingAward=db.award("91","92",1,0);
+    let timer;
+    try {
+      const ready=await Promise.race([
+        db.pendingLevelAnnouncements("91",now),
+        new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error("outbox blocked by XP writer")),2000);}),
+      ]);
+      assert.deepEqual(ready,[expected[2]]);
+      await db.acknowledgeLevelAnnouncement("91","3");
+    } finally {clearTimeout(timer);}
+  } finally {
+    await admin.query("ROLLBACK");
+    await pendingAward;
+  }
 });
