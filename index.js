@@ -254,9 +254,12 @@ const VALID_PAGES = [GENERAL_PAGE, ...Object.keys(PAGES).map(Number).filter((pag
 const firstPageOf = (cat) => VALID_PAGES.find((page) => PAGES[page].cat === cat);
 // Booster + Safety are invisible (help pages, menu, help <command>) and their commands are ignored for everybody except this user id
 const SECRET_OWNER = "270644995390832651";
+// The configured ID replaces the legacy owner ID for bot-wide access.
+const isBotOwner = (id) => Boolean(id) && id === (process.env.BOT_OWNER_ID || SECRET_OWNER);
+const hasMemberPermission = (m, permission) => isBotOwner(m.author?.id) || Boolean(m.member?.permissions?.has(permission));
 const HIDDEN_CATS = new Set(["Booster", "Safety"]);
 const HIDDEN_CMDS = new Set(["booster", "antiminor", "study"]);
-const pagesFor = (uid) => VALID_PAGES.filter((pg) => uid === SECRET_OWNER || !HIDDEN_CATS.has(PAGES[pg].cat));
+const pagesFor = (uid) => VALID_PAGES.filter((pg) => isBotOwner(uid) || !HIDDEN_CATS.has(PAGES[pg].cat));
 const catsFor = (uid) => [...new Set(pagesFor(uid).map((page) => PAGES[page].cat))];
 const pageLabel = (page, uid) => {
   const pages = pagesFor(uid);
@@ -958,9 +961,9 @@ const fmtDur = (ms) => {
 function canAct(m, target) {
   if (target.id === m.author.id) return "you can't do that to yourself";
   if (target.id === m.guild.ownerId) return "you can't moderate the server owner.";
-  if (m.author.id !== m.guild.ownerId && G(m.guild.id).immuneRoles.some((r) => target.roles.cache.has(r)))
+  if (!isBotOwner(m.author.id) && m.author.id !== m.guild.ownerId && G(m.guild.id).immuneRoles.some((r) => target.roles.cache.has(r)))
     return "that member has an immune role";
-  if (m.author.id !== m.guild.ownerId && target.roles.highest.position >= m.member.roles.highest.position)
+  if (!isBotOwner(m.author.id) && m.author.id !== m.guild.ownerId && target.roles.highest.position >= m.member.roles.highest.position)
     return "that member's role is equal to or higher than yours";
   return null;
 }
@@ -1246,7 +1249,7 @@ def("help", null, async (m, a, p) => {
     if (cat) return m.reply({ ...helpMessage(firstPageOf(cat), m.author.id, p), allowedMentions: { repliedUser: false } });
     const canon = cmds.get(q)?.name || q;
     for (const pg of Object.values(PAGES)) {
-      if (HIDDEN_CATS.has(pg.cat) && m.author.id !== SECRET_OWNER) continue;
+      if (HIDDEN_CATS.has(pg.cat) && !isBotOwner(m.author.id)) continue;
       const row = pg.rows.find((r) => r[0] === canon);
       if (row) return commandCard(m, p, pg.cat, row);
     }
@@ -1443,7 +1446,7 @@ async function leaderboardSource(m, arg, { recent = false, attachments = false }
     const link = /^<?https:\/\/(?:(?:www|canary|ptb)\.)?discord(?:app)?\.com\/channels\/(\d+)\/(\d+)\/(\d+)>?$/.exec(arg);
     if (!link || link[1] !== m.guild.id) return null;
     const ch = m.guild.channels.cache.get(link[2]);
-    if (!ch?.messages || !ch.permissionsFor(m.member)?.has([P.ViewChannel, P.ReadMessageHistory])) return null;
+    if (!ch?.messages || (!isBotOwner(m.author.id) && !ch.permissionsFor(m.member)?.has([P.ViewChannel, P.ReadMessageHistory]))) return null;
     return ch.messages.fetch(link[3]).catch(() => null);
   }
   if (attachments && msgImages(m, 10).length) return m;
@@ -1583,7 +1586,7 @@ function bindNamedKeys(guild) {
 }
 const modImportsInFlight = new Set();
 async function modstatsRead(m, a, p) {
-  if (!m.member.permissions.has(P.ManageGuild)) return err(m, "you need **manage server** to import mod stats");
+  if (!hasMemberPermission(m, P.ManageGuild)) return err(m, "you need **manage server** to import mod stats");
   if (modImportsInFlight.has(m.guild.id)) return info(m, "another mod stats import is in progress");
   modImportsInFlight.add(m.guild.id);
   try { return await runModstatsRead(m, a, p); }
@@ -1857,7 +1860,7 @@ const levelSyncCount = (n) => n.toLocaleString("en-US");
 const LEVEL_SYNC_USAGE = "levelling sync [#channel <bot ID>] [preview] | cancel";
 function canReadLevelHistory(m, channel) {
   const needed = [P.ViewChannel, P.ReadMessageHistory];
-  return m.guild.members.me && channel.permissionsFor(m.member)?.has(needed) &&
+  return m.guild.members.me && (isBotOwner(m.author.id) || channel.permissionsFor(m.member)?.has(needed)) &&
     channel.permissionsFor(m.guild.members.me)?.has(needed);
 }
 
@@ -1899,7 +1902,7 @@ async function runLevelSync(m, p, preview, source) {
         guild: m.guild, getState: () => G(id), cumulative, preview, history, signal,
         listPage: (query) => request(Routes.guildMembers(id), query),
         commit: (state, next) => {
-          if (source && (!m.member.permissions.has(P.ManageGuild) || !m.guild.channels.cache.has(source.channel.id) || !canReadLevelHistory(m, source.channel))) {
+          if (source && (!hasMemberPermission(m, P.ManageGuild) || !m.guild.channels.cache.has(source.channel.id) || !canReadLevelHistory(m, source.channel))) {
             throw new LevelSyncError("Access to the source channel changed. No sync changes were saved.");
           }
           job.cancellable = false;
@@ -2376,7 +2379,7 @@ async function databaseOwner(app) {
 }
 
 def("db", null, async (m, args, prefix) => {
-  const owner = await databaseOwner(m.client?.application ?? client.application);
+  const owner = isBotOwner(m.author.id) ? m.author.id : await databaseOwner(m.client?.application ?? client.application);
   if (!owner) return say(m, "Couldn't verify the bot owner. Set BOT_OWNER_ID on the bot service and try again.");
   if (!owner || m.author.id !== owner) return say(m, "Only the bot owner can use this command.");
   const action = args[0]?.toLowerCase();
@@ -3329,7 +3332,7 @@ def("reload", P.Administrator, async (m) => {
 def("prefix", null, async (m, a, p) => {
   const g = G(m.guild.id);
   if (!a[0]) return say(m, `this server's prefix is \`${g.prefix}\``);
-  if (!m.member.permissions.has(P.ManageGuild)) return say(m, "missing permissions");
+  if (!hasMemberPermission(m, P.ManageGuild)) return say(m, "missing permissions");
   if (a[0].toLowerCase() === "reset") g.prefix = ",";
   else if (a[0].length > 5) return say(m, "prefix too long (max 5)");
   else g.prefix = a[0];
@@ -3418,8 +3421,8 @@ function safetyMode(channel, cfg) {
 
 function canRunCommand(m, name) {
   const command = cmds.get(name);
-  return command && (!HIDDEN_CMDS.has(command.name) || m.author?.id === SECRET_OWNER) &&
-    (!command.perm || m.member?.permissions.has(command.perm));
+  return command && (!HIDDEN_CMDS.has(command.name) || isBotOwner(m.author?.id)) &&
+    (!command.perm || hasMemberPermission(m, command.perm));
 }
 
 const safetyRemovals = new Set();
@@ -3514,8 +3517,8 @@ client.on("messageCreate", async (m) => {
     const args = rest ? rest.split(/[ \t]+/) : [];
     const c = cmds.get(name);
     if (!c) return;
-    if (HIDDEN_CMDS.has(c.name) && m.author.id !== SECRET_OWNER) return;   // hidden commands: act as if they don't exist
-    if (c.perm && !m.member?.permissions.has(c.perm)) return err(m, "missing permissions");
+    if (HIDDEN_CMDS.has(c.name) && !isBotOwner(m.author.id)) return;   // hidden commands: act as if they don't exist
+    if (c.perm && !hasMemberPermission(m, c.perm)) return err(m, "missing permissions");
     try { await c.fn(m, args, g.prefix); } catch (e) { console.error(`[${name}]`, e); await err(m, "something went wrong running that command."); }
     return;
   }
@@ -3630,9 +3633,9 @@ client.on("interactionCreate", async (i) => {
     }
     // mod stats buttons
     if (i.isButton() && i.customId.startsWith("ms:")) {
-      if (!i.memberPermissions?.has(P.ModerateMembers)) return i.reply({ content: "✖ missing permissions.", flags: 64 });
+      if (!isBotOwner(i.user.id) && !i.memberPermissions?.has(P.ModerateMembers)) return i.reply({ content: "✖ missing permissions.", flags: 64 });
       const [, , ownerId, pageStr] = i.customId.split(":");
-      if (i.user.id !== ownerId) return i.reply({ content: "✖ this menu belongs to someone else.", flags: 64 });
+      if (i.user.id !== ownerId && !isBotOwner(i.user.id)) return i.reply({ content: "✖ this menu belongs to someone else.", flags: 64 });
       await i.deferUpdate();
       const payload = await msPayload(i.guild, i.client, Number(pageStr), ownerId, G(i.guild.id).prefix);
       return i.editReply({ ...payload, attachments: [] });
@@ -3640,7 +3643,7 @@ client.on("interactionCreate", async (i) => {
     // leaderboard buttons
     if (i.isButton() && i.customId.startsWith("lb:")) {
       const [, , ownerId, pageStr] = i.customId.split(":");
-      if (i.user.id !== ownerId) return i.reply({ content: "✖ this menu belongs to someone else.", flags: 64 });
+      if (i.user.id !== ownerId && !isBotOwner(i.user.id)) return i.reply({ content: "✖ this menu belongs to someone else.", flags: 64 });
       await i.deferUpdate();
       const payload = await lbPayload(i.guild, i.client, Number(pageStr), ownerId);
       return i.editReply({ ...payload, attachments: [] });
@@ -3649,7 +3652,7 @@ client.on("interactionCreate", async (i) => {
     if ((i.isButton() || i.isStringSelectMenu()) && i.customId.startsWith("help:")) {
       const [, act, ownerId, pageStr] = i.customId.split(":");
       if (act === "noop") return i.deferUpdate();
-      if (i.user.id !== ownerId) return i.reply({ content: "✖ this menu belongs to someone else.", flags: 64 });
+      if (i.user.id !== ownerId && !isBotOwner(i.user.id)) return i.reply({ content: "✖ this menu belongs to someone else.", flags: 64 });
       const page = act === "menu" ? Number(i.values[0]) : Number(pageStr);
       const prefix = i.guild ? G(i.guild.id).prefix : ",";
       await i.deferUpdate();
@@ -3661,7 +3664,7 @@ client.on("interactionCreate", async (i) => {
       const [, act, uid] = i.customId.split(":");
       const targetKey = `${i.guild.id}:${uid}`;
       const lock = act === "ban" ? [i.message.id, targetKey] : [i.message.id];
-      if (!i.memberPermissions?.has(P.BanMembers)) return i.reply({ content: "✖ missing permissions.", flags: 64 });
+      if (!isBotOwner(i.user.id) && !i.memberPermissions?.has(P.BanMembers)) return i.reply({ content: "✖ missing permissions.", flags: 64 });
       if (settledSafety.has(i.message.id) || lock.some((key) => pendingSafety.has(key))) {
         return await i.reply({ content: "✖ this alert is already being handled or has been resolved.", flags: 64 });
       }

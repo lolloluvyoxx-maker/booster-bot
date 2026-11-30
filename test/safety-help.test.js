@@ -31,6 +31,22 @@ test("General opens first and is first in menu and paging for both audiences", a
   }
 });
 
+test("configured bot owner can navigate a menu belonging to another member", async (t) => {
+  const prior = process.env.BOT_OWNER_ID;
+  process.env.BOT_OWNER_ID = OWNER;
+  t.after(() => { if (prior === undefined) delete process.env.BOT_OWNER_ID; else process.env.BOT_OWNER_ID = prior; });
+  let edits = 0, denied = 0;
+  const interaction = client.listeners("interactionCreate")[0];
+  const i = { customId: `help:go:${USER}:2`, isButton: () => true, isStringSelectMenu: () => false,
+    message: { createdTimestamp: Date.now() }, guild: { id: gid }, user: { id: OWNER },
+    deferUpdate: async () => {}, editReply: async () => { edits++; }, reply: async () => { denied++; } };
+  await interaction(i);
+  assert.equal(edits, 1);
+  i.user.id = "100000000000000077";
+  await interaction(i);
+  assert.equal(denied, 1);
+});
+
 test("Anti-minor catches clear claims and does not treat common conversation as an age claim", () => {
   for (const text of ["I’m 16 years old", "I'm underage", "I am a minor", "I was born in " + (new Date().getFullYear() - 16),
     "15 years old", "16 m", "71 reversed", "I'm 15 and I said I was 22 before"]) assert.ok(minorCheck(text), text);
