@@ -3612,6 +3612,7 @@ def("synccategory", P.ManageChannels, async (m) => {
 // ---------------------------------------------------------------------
 //  Events
 // ---------------------------------------------------------------------
+const levelSlash=require("./level-slash");
 const rosterReady=new Set(), rosterVersion=new Map(), rosterRuns=new Set();
 async function refreshRoster(guild){
   if(!postgres || rosterRuns.has(guild.id))return;
@@ -3672,6 +3673,7 @@ const rewardTick=()=>Promise.allSettled([...client.guilds.cache.values()].filter
 client.on("roleUpdate",(_,role)=>{if(role.guild)reconcileRewards(role.guild).catch(()=>{});});
 client.on("roleDelete",role=>{if(role.guild)reconcileRewards(role.guild).catch(()=>{});});
 client.once(Events.ClientReady, () => {
+  levelSlash.register(client.application.commands).catch(e=>console.error("[slash registration]",e.code||e.name));
   console.log(`logged in as ${client.user.tag}`);
   const tick = () => runAutoBoosters().catch((e) => console.error("[booster autosweep]", e.code || e.name));
   const rosterTick=async()=>{for(const g of client.guilds.cache.values())await refreshRoster(g);};
@@ -3945,6 +3947,7 @@ client.on("messageReactionRemove", (r, u) => {
 const pendingSafety = new Set(), settledSafety = new Set();
 client.on("interactionCreate", async (i) => {
   try {
+    if(await levelSlash.dispatch(i,cmds,isBotOwner,db.guilds[i.guildId]?.prefix||","))return;
     // an old menu (e.g. the bot restarted meanwhile) is switched off; a used one stays alive 5 more minutes
     if ((i.isButton() || i.isStringSelectMenu()) && /^(help|lb|ms):/.test(i.customId) && i.customId !== "help:noop") {
       const last = i.message.editedTimestamp || i.message.createdTimestamp;
