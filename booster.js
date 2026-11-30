@@ -37,10 +37,9 @@ module.exports = function registerBooster({
   // ---- booster
   const isExempt = (member, cfg) =>
     cfg.exemptRoles.some((r) => member.roles.cache.has(r));
-  const tpl = (t, member) =>
-    String(t)
-      .replaceAll("{user}", `<@${member.id}>`)
-      .replaceAll("{server}", member.guild.name);
+  const tpl = (template, member) =>
+    String(template).replace(/\{(user|server|guild)\}/g, (_, key) =>
+      key === "user" ? `<@${member.id}>` : member.guild.name);
   const perksGuildOf = (c, cfg) =>
     cfg.perksGuildId
       ? (c?.guilds ?? client.guilds).cache.get(cfg.perksGuildId)
@@ -100,6 +99,32 @@ module.exports = function registerBooster({
   const approvedAccess = (source, pg, cfg) =>
     cfg.accessBinding === pg?.id + ":" + cfg.perksRoleId &&
     usableAccess(source, pg, cfg.perksRoleId);
+  async function notifyBoost(member, cfg, boosting, left) {
+    const runtime = (G(member.guild.id).boosterState ??= {});
+    const events = (runtime.notifications ??= {});
+    const transition = boosting
+      ? String(
+          member.premiumSinceTimestamp ||
+            Number(member.premiumSince) ||
+            "active",
+        )
+      : "stopped";
+    if (events[member.id] === transition) return;
+    events[member.id] = transition;
+    save();
+    await durable(); // at-most-once notification across reconnects
+
+    const dm = !left && (boosting ? cfg.boostThanks !== false : cfg.dm);
+    if (!dm) return {};
+    const content = tpl(boosting ? cfg.boostMsg : cfg.unboostMsg, member);
+    try {
+      await member.send({ content, allowedMentions: { parse: [] } });
+      return {};
+    } catch(e) {
+      console.error("[boost DM]", e.code || e.name);
+      return { dmFailed: true };
+    }
+  }
   async function applyBoost(
     member,
     boosting,
@@ -107,6 +132,9 @@ module.exports = function registerBooster({
   ) {
     const cfg = G(member.guild.id).booster;
     if (!cfg.enabled) return;
+    const sent = notify ? notifyBoost(member, cfg, boosting, left).catch((e) => {
+      console.error("[boost notification]", e.code || e.name);
+    }) : null;
     const st = G(member.guild.id).boosterState;
     if (boosting && st?.pending?.[member.id] != null) {
       delete st.pending[member.id];
@@ -174,42 +202,16 @@ module.exports = function registerBooster({
     }
     if (!localOk) detail += " · couldn't update booster role";
     if (!notify) return;
-    const runtime = (G(member.guild.id).boosterState ??= {});
-    const events = (runtime.notifications ??= {});
-    const transition = boosting
-      ? String(
-          member.premiumSinceTimestamp ||
-            Number(member.premiumSince) ||
-            "active",
-        )
-      : "stopped";
-    if (events[member.id] === transition) return;
-    events[member.id] = transition;
-    save();
-    await durable(); // at-most-once notification across reconnects
-
-    const text = tpl(
-      boosting ? cfg.boostMsg : cfg.unboostMsg,
-      member,
-    ).replaceAll(
-      `<@${member.id}>`,
-      () => member.user?.username || `Member ${member.id}`,
-    );
+    const notification = await sent;
+    if (!notification) return;
+    const { dmFailed } = notification;
+    if (dmFailed) detail += " · couldn't deliver DM";
     const log =
       cfg.logChannel && member.guild.channels.cache.get(cfg.logChannel);
     if (log) {
-      const defaults = DEFAULTS().booster;
-      const custom = (
-        boosting
-          ? cfg.boostMsg !== defaults.boostMsg
-          : cfg.unboostMsg !== defaults.unboostMsg
-      )
-        ? text
-        : undefined;
       try {
         const png = await boostLogImage(member, boosting, detail, pg?.name);
         await log.send({
-          content: custom,
           files: [
             new AttachmentBuilder(png, {
               name: "booster.png",
@@ -221,13 +223,13 @@ module.exports = function registerBooster({
       } catch {
         await log
           .send({
-            content: `${text} — ${detail}`.slice(0, 2000),
+            content: `<@${member.id}> — ${detail}`.slice(0, 2000),
             allowedMentions: { parse: [] },
           })
           .catch((e) => console.error("[boost log]", e.code || e.name));
       }
     }
-    if (cfg.dm && !left) await member.send(text).catch(() => {});
+
   }
 
   const boostUpdates = new Map(),
@@ -657,6 +659,8 @@ module.exports = function registerBooster({
             !!perms(pg)?.has(P.KickMembers),
           "Dedicated access role authorized: " +
             approvedAccess(m.guild.id, pg, cfg),
+          ...(pg && cfg.perksRoleId && !approvedAccess(m.guild.id, pg, cfg)
+            ? [`Review the role and run ${p}booster access ${cfg.perksRoleId} from the main server.`] : []),
           "Last reconciliation: " + date(state.lastReconcile),
           "Last sweep: " + date(state.lastSweep),
         ].join("\n"),
@@ -781,14 +785,15 @@ module.exports = function registerBooster({
     }
     if (sub === "dm") {
       const v = (a[1] || "").toLowerCase();
-      cfg.dm = v === "on" ? true : v === "off" ? false : !cfg.dm;
+      cfg.dm = v === "on" ? true : v === "off" ? false : cfg.boostThanks === false;
+      cfg.boostThanks = cfg.dm;
       save();
       return ok(m, `boost DMs **${cfg.dm ? "on" : "off"}**`);
     }
     if (sub === "boostmsg" || sub === "unboostmsg") {
       const key = sub === "boostmsg" ? "boostMsg" : "unboostMsg";
       if (!a[1])
-        return info(m, `current: ${cfg[key]}\nvariables: {user} {server}`);
+        return info(m, `current: ${cfg[key]}\nvariables: {user} {server} {guild}`);
       cfg[key] =
         off(a[1]) && a.length === 2
           ? DEFAULTS().booster[key]
@@ -860,6 +865,7 @@ module.exports = function registerBooster({
       delete (G(m.guild.id).boosterState ??= {}).pending;
       cfg.perksRoleId = role.id;
       save();
+      await durable();
       const result = cfg.enabled ? await syncBoosters(m.guild, cfg) : null;
       const status = !cfg.enabled
         ? ""
@@ -978,7 +984,7 @@ module.exports = function registerBooster({
           "Booster role (here)",
           cfg.roleId ? roleLabel(m, cfg.roleId) : "not set",
         ],
-        ["Boost DM", cfg.dm ? "on" : "off"],
+        ["Boost thank-you DM", cfg.boostThanks === false ? "off" : "on"],
         [
           "Perks server",
           cfg.perksGuildId ? (pg?.name ?? "unknown server") : "not set",

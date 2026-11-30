@@ -87,7 +87,15 @@ Re-running the sync never reduces XP. Deleted announcements, levels that were ne
 
 ## Booster perks and ongoing XP
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:690c995b11beabf57b4c6310891bf203a06d1590aea58a542ec7482fd3d6b8a4 -->
+
 To use a second server for perks, invite the bot there, then run `,booster perks <server ID>` and `,booster access <role ID>` from the main server. Use a role dedicated to this Booster setup. The bot needs **Manage Roles** and a higher role than each role it manages, in both servers. Enable **Server Members Intent**. Boosters must join the perks server before the bot can grant its role.
+
+When a member starts boosting, the bot sends the configured `,booster boostmsg` privately by default. `{guild}` and `{server}` both insert the main server name; `{user}` inserts the member mention. The staff channel receives the result card. Use `,booster dm off` to opt out of DMs. A current booster joining the perks server gets the approved role after the bot verifies their boost in the main server. Use `,booster doctor` to check the binding and `,booster sync` to repair access for current members.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- coderabbit-ai-generated:v1 -->
 

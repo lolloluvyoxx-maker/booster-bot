@@ -271,7 +271,7 @@ test("a Booster update repairs missing access in a perks-only setup without repe
   const booster = f.members.get(NINA);
   const acts = [];
   f.cfg.booster = { ...f.cfg.booster, enabled: true, dm: true, perksGuildId: CHAN, accessBinding:CHAN+":"+ROLE, perksRoleId: ROLE };
-  booster.premiumSince = new Date();
+  booster.premiumSince = new Date(Date.now()-3600000);
   booster.client = client;
   booster.send = async () => acts.push("dm");
   client.guilds.cache.set(CHAN, { id:CHAN,roles:{cache:new Map([[ROLE,{editable:true,permissions:{has:()=>false}}]])}, members: { fetch: async (id) => ({
@@ -584,4 +584,74 @@ test("replace keeps the old mapped role when Discord refuses the replacement",as
   member.roles.remove=async id=>member.roles.cache.delete(id);
   await require("../index").reconcileRewards(f.guild);
   assert.ok(member.roles.cache.has(ROLE));assert.ok(f.cfg.xp[NINA].rewardRetry);
+});
+
+test("fresh boost thanks go to the member once, with the actual guild name and a separate staff card", async () => {
+  const f = fixture(), member = f.members.get(NINA), dm = [], log = [];
+  Object.assign(f.cfg.booster, { enabled: true, boostMsg: "Thanks {user} for boosting **{guild}** ({server}).", logChannel: CHAN });
+  member.premiumSince = new Date();
+  member.send = async p => dm.push(p);
+  f.guild.channels.cache.set(CHAN, {send: async p => log.push(p)});
+  const update = client.listeners("guildMemberUpdate")[0];
+  await update({premiumSince:null},member);
+  await update({premiumSince:null},member);
+  assert.equal(dm.length,1);
+  assert.equal(dm[0].content,`Thanks <@${NINA}> for boosting **Orbit** (Orbit).`);
+  assert.equal(log.length,1);
+  assert.equal(log[0].content,undefined);
+  assert.equal(log[0].files[0].name,"booster.png");
+});
+
+test("level status shows the last accrual, next threshold and channel exclusion", async () => {
+  const f=fixture(), last=Date.now()-120000;
+  Object.assign(f.cfg,{leveling:true,xp:{[ALEX]:{total:105,last}},xpPolicy:{channels:[CHAN]}});
+  await f.run("levelling","status");
+  const status=f.replies.at(-1).content;
+  assert.match(status,/150 XP to level 2/);
+  assert.match(status,new RegExp("Last XP: <t:"+Math.floor(last/1000)+":R>"));
+  assert.match(status,/This channel is excluded/);
+});
+
+test("perks role is granted on join even while a level reward is waiting on Discord", async t => {
+  const main = fixture(), perk = fixture(), member = perk.members.get(NINA);
+  const access = "100000000000000055";
+  perk.guild.roles.cache.set(access, { editable: true, permissions: { has: () => false } });
+  Object.assign(main.cfg.booster, { enabled: true, perksGuildId: perk.guild.id, perksRoleId: access, accessBinding: perk.guild.id + ":" + access });
+  main.guild.members.fetch = async ({ user, force }) => {
+    assert.equal(user, NINA);
+    assert.equal(force, true);
+    return { premiumSince: new Date() };
+  };
+  client.guilds.cache.set(main.guild.id, main.guild);
+  t.after(() => client.guilds.cache.delete(main.guild.id));
+  perk.cfg.levelRewards = { 1: ROLE };
+  perk.cfg.xp[NINA] = { total: 100 };
+  let release;
+  const slow = new Promise(resolve => { release = resolve; });
+  const grants = [];
+  member.roles.add = async role => {
+    if (role === ROLE) await slow;
+    grants.push(role);
+  };
+  const join = client.listeners("guildMemberAdd")[0](member);
+  try {
+    await new Promise(setImmediate);
+    assert.deepEqual(grants, [access]);
+  } finally {
+    release();
+    await join;
+  }
+});
+
+test("fresh boost seen on a cache miss sends thanks; longstanding boost discovery stays silent", async () => {
+  const f = fixture(), seen = [];
+  f.cfg.booster.enabled = true;
+  const available = client.listeners("guildMemberAvailable")[0];
+  for (const [id, time] of [[NINA, Date.now()], [ALEX, Date.now() - 3600000]]) {
+    const member = f.members.get(id);
+    member.premiumSince = new Date(time);
+    member.send = async () => seen.push(id);
+    await available(member);
+  }
+  assert.deepEqual(seen, [NINA]);
 });

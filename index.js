@@ -2028,13 +2028,22 @@ def(["leveling", "levelling"], P.ManageGuild, async (m, a, p) => {
     if (!target) return err(m, "couldn't find that member");
     const current = g.xp[target.id];
     const total = current ? xpTotal(current.total) : 0;
-    const stats = total === null ? "the stored XP value is invalid" : `**${total} XP** • level **${levelOf(total).level}**`;
+    const progress = total === null ? null : levelOf(total);
+    const settings = policy(g);
+    const roles = target.roles?.cache ?? (target.id === m.author.id ? m.member?.roles?.cache : null);
+    const excluded = [m.channel?.id, m.channel?.parentId].some(id => settings.channels.includes(id));
+    const roleExcluded = settings.roles.some(id => roles?.has(id));
+    const stats = progress ? `**${total} XP** • level **${progress.level}** • ${need(progress.level) - progress.into} XP to level ${progress.level + 1}`
+      : "the stored XP value is invalid";
     const wait = Math.ceil(xpWait(g, current, Date.now()) / 1000);
     return say(m, [
-      `Leveling is **${g.leveling ? "on" : "off"}**. Ordinary messages earn ${policy(g).min}–${policy(g).max} XP once every **${xpCooldown(g)}s** per member.`,
+      `Leveling is **${g.leveling ? "on" : "off"}**. Base award: ${settings.min}–${settings.max} XP per eligible message every **${xpCooldown(g)}s** per member.`,
       `<@${target.id}>: ${stats}.`,
-      g.leveling ? (wait ? `Next XP in **${wait}s**.` : "Ready to earn XP on the next eligible message.")
-        : `Use \`${p}levelling on\` to start earning XP.`,
+      `Last XP: ${current?.last > 0 ? `<t:${Math.floor(current.last / 1000)}:R>` : "no chat award recorded"}.`,
+      !g.leveling ? `Use \`${p}levelling on\` to start earning XP.`
+        : excluded ? "This channel is excluded from XP."
+        : roleExcluded ? "This member has a role excluded from XP."
+        : wait ? `Next XP in **${wait}s**.` : "Ready to earn XP on the next eligible message.",
     ].join("\n"));
   }
   if (v === "cooldown") {
@@ -3446,29 +3455,29 @@ client.on("messageCreate", async (m) => {
   }
 });
 
+// discord.js emits guildMemberAvailable instead of an update on a cache miss.
+function recentlyStartedBoost(member) {
+  const age = Date.now() - Number(member.premiumSince);
+  return age >= 0 && age <= 120_000;
+}
 client.on("guildMemberUpdate", async (o, n) => {
   const is = !!n.premiumSince;
   if (o.partial) {
-    // we don't know the old state: only hand out a missing booster role
+    // Only notify when the boost timestamp indicates a recent start.
     const cfg = G(n.guild.id).booster;
-    if (is && cfg.enabled && (cfg.roleId || cfg.perksRoleId)) await queueBoost(n, true, { notify: false });
+    if (is && cfg.enabled) await queueBoost(n, true, { notify: recentlyStartedBoost(n) });
     return;
   }
   if (!!o.premiumSince !== is) await queueBoost(n, is);
 });
 client.on("guildMemberAvailable", async (member) => {
-  if (member.premiumSince) await queueBoost(member, true, { notify: false });
+  if (member.premiumSince) await queueBoost(member, true, { notify: recentlyStartedBoost(member) });
 });
 client.on("guildMemberRemove", async (member) => {
   await membership(member,false);
   if (member.premiumSince) await queueBoost(member, false, { left: true });
 });
-client.on("guildMemberAdd", async (mem) => {
-  if(mem.premiumSince) await queueBoost(mem,true,{notify:false});
-  await membership(mem,true);
-  await reconcileRewardMember(mem.guild,mem.id,mem,true);
-  const cfg = pjCfg(mem.guild.id);
-  if (cfg.enabled && cfg.channelIds.length) runPingOnJoin(mem, cfg).catch((e) => console.error("[pingonjoin]", e.message));
+async function grantJoinedPerks(mem) {
   // joined a perks server: give the access role if they boost the main server
   try {
     for (const [gid, gd] of Object.entries(db.guilds)) {
@@ -3485,6 +3494,16 @@ client.on("guildMemberAdd", async (mem) => {
       }).catch((e) => console.error("[perks join]", e.code || e.name));
     }
   } catch (e) { console.error("[perks join]", e.message); }
+}
+client.on("guildMemberAdd", async (mem) => {
+  const perks = grantJoinedPerks(mem);
+  try {
+    if(mem.premiumSince) await queueBoost(mem,true,{notify:false});
+    await membership(mem,true);
+    await reconcileRewardMember(mem.guild,mem.id,mem,true);
+    const cfg = pjCfg(mem.guild.id);
+    if (cfg.enabled && cfg.channelIds.length) runPingOnJoin(mem, cfg).catch((e) => console.error("[pingonjoin]", e.message));
+  } finally { await perks; }
 });
 
 client.on("messageDelete", (m) => {
