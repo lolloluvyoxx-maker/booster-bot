@@ -368,32 +368,28 @@ test("sweeps check fresh membership and kick only ineligible perk members", asyn
   const { runAutoBoosters } = require("../index");
 
   f.msg.client = service;
+  f.guild.memberCount = mainRows.length;
+  perk.guild.memberCount = perkRows.length;
+  perk.guild.roles.fetch = async () => perk.guild.roles.cache;
   await f.run("booster", "autosweep", "on");
   assert.equal(f.cfg.booster.autoKick, true);
-  readError = true;
-  await runAutoBoosters();
-  assert.deepEqual(grants, []);
-  assert.deepEqual(revokes, []);
+  readError = true; await runAutoBoosters();
+  assert.deepEqual(kicks, []); assert.deepEqual(grants, []);
   readError = false;
-  calls.length = 0;
-  await runAutoBoosters();
-  assert.deepEqual(calls.filter(([id]) => id === f.guild.id).map(([, after]) => after), ["0", NINA, exempt]);
-  assert.deepEqual(grants, [ALEX]);
-  assert.deepEqual(revokes, []);
-  assert.deepEqual(kicks, [NINA, absent]);
-  await runAutoBoosters();
-  assert.deepEqual(grants, [ALEX]);
-  assert.deepEqual(revokes, []);
-  assert.deepEqual(kicks, [NINA, absent]);
-  await f.run("booster", "autosweep", "off");
-  assert.equal(f.cfg.booster.autoKick, false);
-  perkRows.unshift(makeRow(NINA, []));
-  perkRows.sort((a, b) => a.user.id.localeCompare(b.user.id));
-  calls.length = 0;
-  await runAutoBoosters();
-  assert.deepEqual(calls, []);
-  await f.run("booster", "sweep");
-  assert.deepEqual(kicks, [NINA, absent, NINA]);
+  await f.run("booster","sweep");
+  assert.deepEqual(kicks, []); assert.deepEqual(grants, []);
+  assert.match(f.replies.at(-1).content,/Dry run: 2/);
+  await runAutoBoosters(); assert.deepEqual(grants,[ALEX]); assert.deepEqual(kicks,[]);
+  assert.deepEqual(Object.keys(f.cfg.boosterState.pending),[NINA,absent]);
+  for (const id of [NINA,absent]) f.cfg.boosterState.pending[id] -= 25*3600000;
+  await f.run("booster","sweep","confirm"); assert.deepEqual(kicks,[]); // breaker: 2/7
+  // Extend roster with protected bots so the candidates are below the percentage cap.
+  for (let i=20;i<40;i++) perkRows.push({...makeRow("1000000000000000"+i,[]),user:{id:"1000000000000000"+i,bot:true}});
+  perk.guild.memberCount = perkRows.length;
+  await f.run("booster","sweep","confirm"); assert.deepEqual(kicks,[NINA,absent]);
+  assert.equal(f.cfg.boosterState.audit.filter(e=>e.status==="kicked").length,2);
+  await f.run("booster","autosweep","off");
+  assert.equal(f.cfg.booster.autoKick,false);
 });
 
 test("chat earns XP with the existing cooldown and preserves numeric-string XP from disk", async (t) => {
@@ -488,4 +484,12 @@ test("warn sends only a PNG in DM and the mod log is plain text", async () => {
   assert.equal(dms[0].files[0].name, "warning.png");
   assert.match(logs[0].content, /Please follow the channel rules/);
   assert.equal(logs[0].embeds, undefined);
+});
+
+test("confirmed and preview sweeps reject an incomplete nonempty roster", async () => {
+  const { listBoostMembers } = require("../booster-sync");
+  let calls = 0;
+  const guild = { id: "123", memberCount: 2, client: { rest: { get: async () =>
+    calls++ ? [] : [{user:{id:ALEX},roles:[],premium_since:null}] } } };
+  await assert.rejects(listBoostMembers(guild), /incomplete/i);
 });
