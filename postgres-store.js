@@ -1,4 +1,4 @@
-const { Client } = require("pg");
+const { Client, Pool } = require("pg");
 
 const safe = (v, label) => {
   const n = typeof v === "string" && /^\d+$/.test(v) ? Number(v) : v;
@@ -70,6 +70,7 @@ CREATE TABLE IF NOT EXISTS level_announcement_outbox(
  ordinal bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
  guild_id text NOT NULL, id text NOT NULL UNIQUE, payload json NOT NULL
 );
+ALTER TABLE level_announcement_outbox ADD COLUMN IF NOT EXISTS retry_at bigint NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS level_outbox_guild_order ON level_announcement_outbox(guild_id,ordinal);
 CREATE TABLE IF NOT EXISTS booster_state(guild_id text PRIMARY KEY,data json NOT NULL);
 `;
@@ -79,6 +80,9 @@ async function openPostgres(connectionString, seed, { onLost } = {}) {
     connectionTimeoutMillis: 5000,
     statement_timeout: 30000,
   });
+  // Delivery is independent of the XP writer and its advisory lock.
+  const outbox = new Pool({connectionString,max:2,connectionTimeoutMillis:5000,statement_timeout:30000});
+  outbox.on("error", e => console.error("[level outbox connection]",e.code||e.name));
   let closing = false,
     lost = false,
     tail = Promise.resolve();
@@ -126,6 +130,7 @@ async function openPostgres(connectionString, seed, { onLost } = {}) {
     boostMembers: new Map(),
     audits: new Map(),
   };
+  let baseJSON;
   async function persist(parts) {
     const changed = [];
     for (const [key, val] of parts.xp) {
@@ -200,10 +205,12 @@ async function openPostgres(connectionString, seed, { onLost } = {}) {
     for (const g of previous.boosters.keys())
       if (!parts.boosters.has(g))
         await c.query("DELETE FROM booster_state WHERE guild_id=$1", [g]);
-    await c.query(
+    const json=JSON.stringify(parts.base);
+    if (json!==baseJSON) await c.query(
       "UPDATE xx_bot_state SET data=$1,revision=revision+1 WHERE id=1",
-      [JSON.stringify(parts.base)],
+      [json],
     );
+    return json;
   }
   const insertLevelAnnouncements = (g, entries) => c.query(
     "INSERT INTO level_announcement_outbox(guild_id,id,payload) SELECT $1, value->>'id', value FROM json_array_elements($2::json) WITH ORDINALITY AS items(value, position) ORDER BY position",
@@ -279,14 +286,15 @@ async function openPostgres(connectionString, seed, { onLost } = {}) {
       return row.data;
     });
     previous = split(data);
+    baseJSON = JSON.stringify(previous.base);
     return {
       data,
       write: (state, meta) =>
         run(async () => {
           const parts = split(state);
-          await tx(async () => {
+          baseJSON = await tx(async () => {
             await label(meta);
-            await persist(parts);
+            return persist(parts);
           });
           previous = parts;
         }),
@@ -351,45 +359,52 @@ async function openPostgres(connectionString, seed, { onLost } = {}) {
             rows: rows.map((r) => [r.user_id, { total: Number(r.total) }]),
           };
         }),
-      pendingLevelAnnouncements: (g) => run(async () => (await c.query(
-        "SELECT payload FROM level_announcement_outbox WHERE guild_id=$1 ORDER BY ordinal LIMIT 100",[g],
-      )).rows.map(r=>r.payload)),
+      pendingLevelAnnouncements: async (g, now = Date.now()) => (await outbox.query(
+        "SELECT payload FROM level_announcement_outbox WHERE guild_id=$1 AND retry_at<=$2 ORDER BY ordinal LIMIT 100",[g,now],
+      )).rows.map(r=>r.payload),
       exportLevelAnnouncements: () => run(async () => (await c.query(
         "SELECT guild_id,payload FROM level_announcement_outbox ORDER BY ordinal",
       )).rows),
-      acknowledgeLevelAnnouncement: (g,id) => run(() => c.query(
+      deferLevelAnnouncement: (g,id,retryAt) => outbox.query(
+        "UPDATE level_announcement_outbox SET retry_at=$3 WHERE guild_id=$1 AND id=$2",[g,id,retryAt],
+      ),
+      acknowledgeLevelAnnouncement: (g,id) => outbox.query(
         "DELETE FROM level_announcement_outbox WHERE guild_id=$1 AND id=$2",[g,id],
-      )),
-      award: (g, u, amount, cooldown, makeAnnouncements) =>
+      ),
+      award: (g, u, amount, cooldown, announcements = [], expected) =>
         run(async () => {
           safe(amount, "award");
           safe(cooldown, "cooldown");
-          const {
-            rows: [r],
-          } = await tx(async () => {
-            await label({
-              source: "chat",
-              actor: u,
-              reason: "eligible message",
-            });
-            const result = await c.query(
-              `INSERT INTO member_xp(guild_id,user_id,total,last_award_at)
-          VALUES($1,$2,$3,floor(extract(epoch from clock_timestamp())*1000)::bigint)
-          ON CONFLICT(guild_id,user_id) DO UPDATE SET total=least(9007199254740991,member_xp.total+excluded.total),
-          last_award_at=excluded.last_award_at,updated_at=now() WHERE excluded.last_award_at-member_xp.last_award_at >= $4
-          RETURNING total,last_award_at`,
-              [g, u, amount, cooldown],
-            );
-            if (result.rows[0] && makeAnnouncements) {
-              const entries = makeAnnouncements(safe(result.rows[0].total, "XP"));
-              if (entries.length) await insertLevelAnnouncements(g,entries);
-            }
-            return result;
-          });
+          const key=keyOf(g,u);
+          const before=JSON.parse(previous.xp.get(key)||"{}");
+          if (expected!=null && (before.total??0)!==expected) throw new Error("XP snapshot changed");
+          // Award, ledger trigger and outbox inserts share the implicit
+          // transaction of this statement. The enqueue depends on RETURNING,
+          // so a cooldown rejection never inserts an announcement.
+          const {rows:[r]} = await c.query(
+            `WITH award AS (
+              INSERT INTO member_xp(guild_id,user_id,total,last_award_at)
+              SELECT $1,$2,$3,floor(extract(epoch from clock_timestamp())*1000)::bigint
+              FROM (SELECT set_config('xx.source','chat',true),
+                           set_config('xx.actor',$2,true),
+                           set_config('xx.reason','eligible message',true)) AS labels
+              WHERE true
+              ON CONFLICT(guild_id,user_id) DO UPDATE SET
+                total=least(9007199254740991,member_xp.total+excluded.total),
+                last_award_at=excluded.last_award_at, updated_at=now()
+              WHERE excluded.last_award_at-member_xp.last_award_at >= $4
+              RETURNING total,last_award_at
+            ), enqueue AS (
+              INSERT INTO level_announcement_outbox(guild_id,id,payload)
+              SELECT $1, item->>'id', item FROM award
+              CROSS JOIN json_array_elements($5::json) WITH ORDINALITY AS entries(item, ordinal)
+              ORDER BY ordinal
+            ) SELECT total,last_award_at FROM award`,
+            [g,u,amount,cooldown,JSON.stringify(announcements)],
+          );
           if (!r) return null;
-          const key = keyOf(g, u),
-            xp = {
-              ...JSON.parse(previous.xp.get(key) || "{}"),
+          const xp = {
+              ...before,
               total: safe(r.total, "XP"),
               last: safe(r.last_award_at, "timestamp"),
             };
@@ -399,12 +414,12 @@ async function openPostgres(connectionString, seed, { onLost } = {}) {
       close: async () => {
         closing = true;
         await tail;
-        await c.end();
+        await Promise.all([outbox.end(),c.end()]);
       },
     };
   } catch (e) {
     closing = true;
-    await c.end().catch(() => {});
+    await Promise.allSettled([outbox.end(),c.end()]);
     throw e;
   }
 }

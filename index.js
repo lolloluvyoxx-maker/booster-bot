@@ -3290,13 +3290,16 @@ async function refreshRoster(guild){
     await withXpGuild(guild.id,async()=>{
       if(version!==(rosterVersion.get(guild.id)||0))return;
       const g=G(guild.id), now=Date.now(),purge=[];
+      let changed=false;
       for(const [id,xp] of Object.entries(g.xp)){
-        if(roster.has(id)){if(xp.leftAt){delete xp.leftAt;save();}}
-        else if(!xp.leftAt){xp.leftAt=now;save();}
+        if(roster.has(id)){if(xp.leftAt){delete xp.leftAt;changed=true;}}
+        else if(!xp.leftAt){xp.leftAt=now;changed=true;}
         else if(g.purgeDays>0 && now-xp.leftAt>=g.purgeDays*86400000){purge.push(id);}
       }
+      if(changed)save();
       if(purge.length){const next={...g.xp};for(const id of purge)delete next[id];await commitXp(guild.id,g,next,{source:"purge",reason:"former member retention"});}
-      await durable();rosterReady.add(guild.id);
+      if(changed || dirty) await durable();
+      rosterReady.add(guild.id);
     });
   }catch(e){rosterReady.delete(guild.id);console.error("[roster]",e.code||e.name);}
   finally{rosterRuns.delete(guild.id);}
@@ -3444,19 +3447,31 @@ function deliverLevelAnnouncements(guild) {
     const g = G(guild.id);
     while (!draining) {
       const entries = postgres ? await postgres.pendingLevelAnnouncements(guild.id)
-        : (g.pendingLevelAnnouncements || []).slice(0,100);
+        : (g.pendingLevelAnnouncements || []).filter(entry=>(entry.retryAt||0)<=Date.now()).slice(0,100);
       if (!entries.length) return;
       for (const entry of entries) {
         if (draining) return;
         const id = g.levelChannel || entry.channelId;
         const channel = guild.channels.cache.get(id) || await guild.channels.fetch?.(id);
         if (!channel?.isSendable?.()) throw new Error("Level announcement channel unavailable");
-        await channel.send({content:entry.content,allowedMentions:{parse:[]},nonce:entry.id,enforceNonce:true});
+        try {
+          await channel.send({content:entry.content,allowedMentions:{parse:[]},nonce:entry.id,enforceNonce:true});
+        } catch(e) {
+          // These errors refer to this payload, not the availability of the channel.
+          if (![50035,200000].includes(Number(e.code))) throw e;
+          const retryAt=Date.now()+300000;
+          if(postgres) await postgres.deferLevelAnnouncement(guild.id,entry.id,retryAt);
+          else {entry.retryAt=retryAt;save();if(!flushFile())throw new Error("Could not defer level announcement");}
+          console.error("[level announcement deferred]",guild.id,entry.id,e.code);
+          continue;
+        }
         if (postgres) await postgres.acknowledgeLevelAnnouncement(guild.id,entry.id);
         else {
-          g.pendingLevelAnnouncements.shift();save();
+          const index=g.pendingLevelAnnouncements.findIndex(item=>item.id===entry.id);
+          if(index<0)continue;
+          g.pendingLevelAnnouncements.splice(index,1);save();
           if (!flushFile()) {
-            g.pendingLevelAnnouncements.unshift(entry);
+            g.pendingLevelAnnouncements.splice(index,0,entry);
             throw new Error("Could not acknowledge level announcement");
           }
         }

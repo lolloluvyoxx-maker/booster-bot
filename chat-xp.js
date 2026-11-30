@@ -19,6 +19,9 @@ module.exports =
     deliverLevelAnnouncements,
   }) =>
   async (m, g) => {
+    // A committed award still in cooldown can skip the queue. Recheck under the
+    // guild lock because two fresh messages can arrive before either is stored.
+    if (xpWait(g, g.xp[m.author.id], Date.now())) return;
     const earned = await withXpGuild(m.guild.id, async () => {
       const existing = g.xp[m.author.id],
         u = existing || { total: 0, last: 0 };
@@ -47,7 +50,8 @@ module.exports =
             m.author.id,
             amount,
             xpCooldown(g) * 1000,
-            destination ? makeAnnouncements : undefined,
+            destination ? makeAnnouncements(Math.min(Number.MAX_SAFE_INTEGER, previous + amount)) : [],
+            previous,
           );
           if (row) {
             Object.assign(u, { total: row.total, last: row.last });
