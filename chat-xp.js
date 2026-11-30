@@ -1,6 +1,7 @@
 module.exports =
   ({
     withXpGuild,
+    withRewardMember,
     xpWait,
     xpTotal,
     levelOf,
@@ -17,7 +18,7 @@ module.exports =
     levelAnnouncement,
   }) =>
   async (m, g) => {
-    return withXpGuild(m.guild.id, async () => {
+    const earned = await withXpGuild(m.guild.id, async () => {
       const existing = g.xp[m.author.id],
         u = existing || { total: 0, last: 0 };
       const now = Date.now();
@@ -67,23 +68,36 @@ module.exports =
       }
       eligible.accepted();
       const total = u.total;
-      const { level: after } = levelOf(total);
-      const leveledUp = after > before;
-      if (leveledUp || u.rewardRetry) {
-        const alreadyEarned = Math.min(u.syncedRewardLevel ?? 0, before);
-        const reconcile = u.rewardRetry === "reconcile";
+      const after = levelOf(total).level;
+      return { u, before, after, total };
+    });
+    if (!earned) return;
+    const {u,before,after,total} = earned;
+    const leveledUp = after > before;
+    if (!leveledUp && !u.rewardRetry) return;
+    return withRewardMember(m.guild.id, m.author.id, async () => {
+      const active = g.xp[m.author.id];
+      if (!active || xpTotal(active.total) === null || levelOf(xpTotal(active.total)).level < after) return;
+      if (leveledUp || active.rewardRetry) {
+        const rewardTotal = xpTotal(active.total);
+        const rewardLevel = levelOf(rewardTotal).level;
+        const alreadyEarned = active === u ? Math.min(active.syncedRewardLevel ?? 0, before) : active.syncedRewardLevel ?? 0;
+        const reconcile = active.rewardRetry === "reconcile";
         const { added, failed } = await applyRewards(
           m.member,
           g,
-          after,
+          rewardLevel,
           reconcile,
           reconcile ? 0 : alreadyEarned,
         );
-        if (g.xp[m.author.id] === u) {
-          if (failed) u.rewardRetry = reconcile ? "reconcile" : true;
-          else delete u.rewardRetry;
+        await withXpGuild(m.guild.id, async () => {
+          const current = g.xp[m.author.id];
+          if (!current) return;
+          if (failed) current.rewardRetry = current === active && !reconcile ? true : "reconcile";
+          else if (current === active && current.total === rewardTotal) delete current.rewardRetry;
+          else return;
           save();
-        }
+        });
         if (!leveledUp && !added.length) return;
         const text = leveledUp
           ? levelAnnouncement(g, m, after, total)

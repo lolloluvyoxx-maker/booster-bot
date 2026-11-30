@@ -88,6 +88,14 @@ function withXpGuild(id, action) {
   xpJobs.set(id,job);
   return job.finally(()=>{ if(xpJobs.get(id)===job) xpJobs.delete(id); });
 }
+// Role requests for the same member stay ordered without holding the guild XP lock.
+const rewardMemberJobs = new Map();
+function withRewardMember(gid, uid, action) {
+  const key = gid + ":" + uid;
+  const job = (rewardMemberJobs.get(key) || Promise.resolve()).catch(()=>{}).then(action);
+  rewardMemberJobs.set(key, job);
+  return job.finally(()=>{ if (rewardMemberJobs.get(key) === job) rewardMemberJobs.delete(key); });
+}
 // Caller serializes XP mutations per guild. Swap only after durable success.
 async function commitXp(id,state,next,meta={source:"sync"}) {
   const old=state.xp;
@@ -1072,11 +1080,19 @@ async function applyRewards(member, g, level, remove = false, above = 0) {
 }
 
 async function reconcileManualRewards(member, g, xp, level) {
+  const id=member.id, gid=member.guild.id;
   if (xp.syncedRewardLevel > level) xp.syncedRewardLevel = level;
+  const levelTotal=xp.total;
   const { failed } = await applyRewards(member, g, level, true);
-  if (failed) xp.rewardRetry = "reconcile";
-  else delete xp.rewardRetry;
-  save();
+  await withXpGuild(gid,async()=>{
+    const current=g.xp[id];
+    if(!current)return;
+    if(failed) current.rewardRetry="reconcile";
+    else if(current===xp && xp.total===levelTotal) delete xp.rewardRetry;
+    else return;
+    save();
+    await durable();
+  });
   return failed;
 }
 
@@ -1232,11 +1248,7 @@ function minorCheck(text, dbg) {
 //  Commands
 // ---------------------------------------------------------------------
 const cmds = new Map();
-const def = (names, perm, fn) => {
-  if (["addxp","setlevel","resetxp","lbread"].includes(names)) {
-    const handler=fn; fn=(m,a,p)=>withXpGuild(m.guild.id,async()=>{const v=await handler(m,a,p);await durable();return v});
-  }
-  for (const n of [].concat(names)) cmds.set(n, { perm, fn, name: [].concat(names)[0] }); };
+const def = (names, perm, fn) => { for (const n of [].concat(names)) cmds.set(n, { perm, fn, name: [].concat(names)[0] }); };
 registerMusic(client, { def, card, err, usage });
 
 function commandCard(m, p, cat, row) {
@@ -1976,14 +1988,19 @@ def(["leveling", "levelling"], P.ManageGuild, async (m, a, p) => {
       const entries=postgres?await postgres.history(gid,uid):rows().slice(0,10);
       return say(m,entries.map(e=>`${new Date(e.at).toISOString()} · ${e.source} · ${e.delta} XP → ${e.total} · ${e.actor||"system"} · ${String(e.reason||e.source).slice(0,50)}`).join("\n")||"No XP history recorded.");
     }
-    return withXpGuild(gid,async()=>{
-      const all=postgres?[]:rows(), e=postgres?await postgres.lastManual(gid,uid):all.find(x=>["addxp","setlevel","resetxp"].includes(x.source)&&!all.some(r=>r.undo_of===x.id));
-      if(!e)return info(m,"No manual change left to undo");
-      const record=g.xp[uid]||{last:0,total:0}, total=xpTotal(record.total)-Number(e.delta);
-      if(xpTotal(record.total)===null||!Number.isSafeInteger(total)||total<0)return err(m,"cannot reverse this change without invalid XP");
-      const updated={...record,total,rewardRetry:"reconcile"};
-      await commitXp(gid,g,{...g.xp,[uid]:updated},{source:"undo",actor:m.author.id,undo:e.id,reason:"reverse last manual change"});
-      await reconcileManualRewards(mem,g,updated,levelOf(total).level);return ok(m,"Reversed manual change; total XP: "+total);
+    return withRewardMember(gid,uid,async()=>{
+      const result=await withXpGuild(gid,async()=>{
+        const all=postgres?[]:rows(), e=postgres?await postgres.lastManual(gid,uid):all.find(x=>["addxp","setlevel","resetxp"].includes(x.source)&&!all.some(r=>r.undo_of===x.id));
+        if(!e)return {error:"No manual change left to undo"};
+        const record=g.xp[uid]||{last:0,total:0}, total=xpTotal(record.total)-Number(e.delta);
+        if(xpTotal(record.total)===null||!Number.isSafeInteger(total)||total<0)return {error:"cannot reverse this change without invalid XP"};
+        const updated={...record,total,rewardRetry:"reconcile"};
+        await commitXp(gid,g,{...g.xp,[uid]:updated},{source:"undo",actor:m.author.id,undo:e.id,reason:"reverse last manual change"});
+        return {updated,total};
+      });
+      if(result.error)return info(m,result.error);
+      await reconcileManualRewards(mem,g,result.updated,levelOf(result.total).level);
+      return ok(m,"Reversed manual change; total XP: "+result.total);
     });
   }
   if(v==="purge"){
@@ -2028,13 +2045,22 @@ def(["leveling", "levelling"], P.ManageGuild, async (m, a, p) => {
     if (!target) return err(m, "couldn't find that member");
     const current = g.xp[target.id];
     const total = current ? xpTotal(current.total) : 0;
-    const stats = total === null ? "the stored XP value is invalid" : `**${total} XP** • level **${levelOf(total).level}**`;
+    const progress = total === null ? null : levelOf(total);
+    const settings = policy(g);
+    const roles = target.roles?.cache ?? (target.id === m.author.id ? m.member?.roles?.cache : null);
+    const excluded = [m.channel?.id, m.channel?.parentId].some(id => settings.channels.includes(id));
+    const roleExcluded = settings.roles.some(id => roles?.has(id));
+    const stats = progress ? `**${total} XP** • level **${progress.level}** • ${need(progress.level) - progress.into} XP to level ${progress.level + 1}`
+      : "the stored XP value is invalid";
     const wait = Math.ceil(xpWait(g, current, Date.now()) / 1000);
     return say(m, [
-      `Leveling is **${g.leveling ? "on" : "off"}**. Ordinary messages earn ${policy(g).min}–${policy(g).max} XP once every **${xpCooldown(g)}s** per member.`,
+      `Leveling is **${g.leveling ? "on" : "off"}**. Base award: ${settings.min}–${settings.max} XP per eligible message every **${xpCooldown(g)}s** per member.`,
       `<@${target.id}>: ${stats}.`,
-      g.leveling ? (wait ? `Next XP in **${wait}s**.` : "Ready to earn XP on the next eligible message.")
-        : `Use \`${p}levelling on\` to start earning XP.`,
+      `Last XP: ${current?.last > 0 ? `<t:${Math.floor(current.last / 1000)}:R>` : "no chat award recorded"}.`,
+      !g.leveling ? `Use \`${p}levelling on\` to start earning XP.`
+        : excluded ? "This channel is excluded from XP."
+        : roleExcluded ? "This member has a role excluded from XP."
+        : wait ? `Next XP in **${wait}s**.` : "Ready to earn XP on the next eligible message.",
     ].join("\n"));
   }
   if (v === "cooldown") {
@@ -2259,14 +2285,22 @@ def("lbread", P.ManageGuild, async (m, a, p) => {
   }
   if (!rows.size) return info(m, skipped.length ? `no XP to import; ${skipped.length} invalid, ambiguous, or conflicting rows` : "no members with a level role and missing XP");
   if (apply) {
-    const next = {...g.xp};
-    for (const [id,r] of rows) {
-      const old=g.xp[id], total=xpTotal(old?.total ?? 0);
-      if (total===null) return err(m,"invalid stored XP; import cancelled");
-      r.total=Math.max(total,r.total);
-      if (r.total>total || !old) next[id]={last:0,...old,total:r.total};
-    }
-    await commitXp(m.guild.id,g,next,{source:"import",actor:m.author.id});
+    const invalid=await withXpGuild(m.guild.id,async()=>{
+      const next = {...g.xp};
+      for (const [id,r] of rows) {
+        const old=g.xp[id], total=xpTotal(old?.total ?? 0);
+        if (total===null) return true;
+        if (r.estimated && old) {
+          rows.delete(id); skipped.push(r.mem.displayName); continue;
+        }
+        r.total=Math.max(total,r.total);
+        if (r.total>total || !old) next[id]={last:0,...old,total:r.total};
+      }
+      if (rows.size) await commitXp(m.guild.id,g,next,{source:"import",actor:m.author.id});
+      return false;
+    });
+    if(invalid)return err(m,"invalid stored XP; import cancelled");
+    if(!rows.size)return info(m,"no XP to import; existing member progress was preserved");
   }
   const entries = [...rows.values()];
   const details = entries.slice(0, 5).map(({ mem, total, held, estimated }) => ({
@@ -2294,39 +2328,54 @@ def("addxp", P.ManageGuild, async (m, a, p) => {
   const amt = /^-?\d+$/.test(a[1]) ? Number(a[1]) : NaN;
   if (!mem || isNaN(amt)) return usage(m, p, "addxp <@user> <amount>");
   if (Math.abs(amt) > 10_000_000) return err(m, "that amount is too big (max 10,000,000)");
-  const g = G(m.guild.id);let u = xpOf(g, mem.id);
-  const previous = xpTotal(u.total);
-  if (previous === null) return err(m, "stored XP is invalid; use setlevel to repair it");
-  const updated={...u,total:Math.max(0,Math.min(Number.MAX_SAFE_INTEGER,previous+amt)),rewardRetry:"reconcile"};
-  await commitXp(m.guild.id,g,{...g.xp,[mem.id]:updated},{source:"addxp",actor:m.author.id,reason:a.slice(2).join(" ").slice(0,200)||"addxp"});
-  u=updated;
-  const { level, into } = levelOf(u.total);
-  const failed = await reconcileManualRewards(mem, g, u, level);
-  ok(m, `${mem} is now **level ${level}** with ${into} xp.${failed ? " Some roles could not be updated; I’ll retry on their next XP gain." : ""}`);
+  return withRewardMember(m.guild.id,mem.id,async()=>{
+    const g=G(m.guild.id);
+    const result=await withXpGuild(m.guild.id,async()=>{
+      const u=g.xp[mem.id]||{total:0,last:0}, previous=xpTotal(u.total);
+      if(previous===null)return null;
+      const updated={...u,total:Math.max(0,Math.min(Number.MAX_SAFE_INTEGER,previous+amt)),rewardRetry:"reconcile"};
+      await commitXp(m.guild.id,g,{...g.xp,[mem.id]:updated},{source:"addxp",actor:m.author.id,reason:a.slice(2).join(" ").slice(0,200)||"addxp"});
+      return updated;
+    });
+    if(!result)return err(m,"stored XP is invalid; use setlevel to repair it");
+    const {level,into}=levelOf(result.total);
+    const failed=await reconcileManualRewards(mem,g,result,level);
+    return ok(m,`${mem} is now **level ${level}** with ${into} xp.${failed ? " Some roles could not be updated; I’ll retry on their next XP gain." : ""}`);
+  });
 });
 def("setlevel", P.ManageGuild, async (m, a, p) => {
   const mem = await getMember(m, a[0]);
   const lvl = /^\d+$/.test(a[1]) ? Number(a[1]) : NaN;
   if (!mem || isNaN(lvl) || lvl < 0) return usage(m, p, "setlevel <@user> <level>");
   if (lvl > 1000) return err(m, "max level is 1000");
-  const g = G(m.guild.id);
-  const u={...xpOf(g,mem.id),total:cumulative(lvl),rewardRetry:"reconcile"};
-  await commitXp(m.guild.id,g,{...g.xp,[mem.id]:u},{source:"setlevel",actor:m.author.id,reason:a.slice(2).join(" ").slice(0,200)||"setlevel"});
-  const failed = await reconcileManualRewards(mem, g, u, lvl);
-  ok(m, `${mem} is now **level ${lvl}** with 0 xp.${failed ? " Some roles could not be updated; I’ll retry on their next XP gain." : ""}`);
+  return withRewardMember(m.guild.id,mem.id,async()=>{
+    const g=G(m.guild.id);
+    const u=await withXpGuild(m.guild.id,async()=>{
+      const updated={...(g.xp[mem.id]||{total:0,last:0}),total:cumulative(lvl),rewardRetry:"reconcile"};
+      await commitXp(m.guild.id,g,{...g.xp,[mem.id]:updated},{source:"setlevel",actor:m.author.id,reason:a.slice(2).join(" ").slice(0,200)||"setlevel"});
+      return updated;
+    });
+    const failed=await reconcileManualRewards(mem,g,u,lvl);
+    return ok(m,`${mem} is now **level ${lvl}** with 0 xp.${failed ? " Some roles could not be updated; I’ll retry on their next XP gain." : ""}`);
+  });
 });
 def("resetxp", P.ManageGuild, async (m, a, p) => {
-  const g = G(m.guild.id);
+  const g=G(m.guild.id);
   if ((a[0] || "").toLowerCase() === "all") {
-    const ids=Object.keys(g.xp);await commitXp(m.guild.id,g,{},{source:"resetxp",actor:m.author.id});
-    for (const id of ids) await applyRewards(m.guild.members.cache.get(id), g, 0, true);
-    return ok(m, "reset xp for the whole server");
+    const ids=await withXpGuild(m.guild.id,async()=>{const ids=Object.keys(g.xp);await commitXp(m.guild.id,g,{},{source:"resetxp",actor:m.author.id});return ids;});
+    for(const id of ids) await withRewardMember(m.guild.id,id,async()=>{
+      const mem=m.guild.members.cache.get(id);if(!mem)return;
+      const total=xpTotal(g.xp[id]?.total ?? 0);
+      await applyRewards(mem,g,levelOf(total ?? 0).level,true);
+    });
+    return ok(m,"reset xp for the whole server");
   }
-  const mem = await getMember(m, a[0]);
-  if (!mem) return usage(m, p, "resetxp <@user | all>");
-  const next={...g.xp};delete next[mem.id]; await commitXp(m.guild.id,g,next,{source:"resetxp",actor:m.author.id});
-  await applyRewards(mem, g, 0, true);
-  ok(m, `reset xp for **${mem.user.username}**`);
+  const mem=await getMember(m,a[0]);if(!mem)return usage(m,p,"resetxp <@user | all>");
+  return withRewardMember(m.guild.id,mem.id,async()=>{
+    await withXpGuild(m.guild.id,async()=>{const next={...g.xp};delete next[mem.id];await commitXp(m.guild.id,g,next,{source:"resetxp",actor:m.author.id});});
+    await applyRewards(mem,g,0,true);
+    return ok(m,`reset xp for **${mem.user.username}**`);
+  });
 });
 
 // ---- safety
@@ -3251,19 +3300,28 @@ function membership(mem,present){
 }
 const rewardRuns=new Map();
 async function reconcileRewardMember(guild,id,member,rejoin=false) {
-  return withXpGuild(guild.id,async()=>{
+  return withRewardMember(guild.id,id,async()=>{
     const g=G(guild.id), xp=g.xp[id];
     if(!xp || (!rejoin && (xp.leftAt || xp.retryAt>Date.now())) || !Object.keys(g.levelRewards).length) return;
-    const total=xpTotal(xp.total); if(total===null)return;
     try {
       member ??= guild.members.cache.get(id) || await freshBoostMember(guild,id);
-      if(!member || member.user?.bot)return;
+      if(!member || member.user?.bot || g.xp[id]!==xp)return;
+      const total=xpTotal(xp.total); if(total===null)return;
       const {failed}=await applyRewards(member,g,levelOf(total).level,true,rejoin||xp.rewardRetry==="reconcile"?0:xp.syncedRewardLevel||0);
       if(failed)throw new Error("reward unavailable");
-      if(xp.rewardRetry||xp.retryAt){delete xp.rewardRetry;delete xp.retryAt;delete xp.retryCount;save();}
+      await withXpGuild(guild.id,async()=>{
+        if(g.xp[id]===xp && xp.total===total && (xp.rewardRetry||xp.retryAt)){delete xp.rewardRetry;delete xp.retryAt;delete xp.retryCount;save();}
+      });
     } catch(e){
-      xp.rewardRetry=xp.rewardRetry||true;xp.retryAt=nextRetry(xp.retryCount||0,Date.now());xp.retryCount=(xp.retryCount||0)+1;save();
-      if(xp.retryCount===1 && g.modlog) await guild.channels.cache.get(g.modlog)?.send({content:"Level reward pending for "+id+". Check role hierarchy and Manage Roles.",allowedMentions:{parse:[]}}).catch(()=>{});
+      let first=false;
+      await withXpGuild(guild.id,async()=>{
+        const current=g.xp[id];
+        if(!current)return;
+        current.rewardRetry=current===xp ? (current.rewardRetry||true) : "reconcile";
+        current.retryAt=nextRetry(current.retryCount||0,Date.now());current.retryCount=(current.retryCount||0)+1;save();
+        first=current.retryCount===1;
+      });
+      if(first && g.modlog) await guild.channels.cache.get(g.modlog)?.send({content:"Level reward pending for "+id+". Check role hierarchy and Manage Roles.",allowedMentions:{parse:[]}}).catch(()=>{});
     }
   });
 }
@@ -3364,7 +3422,7 @@ async function enforceSafety(m, cfg, mode) {
   } finally { if (m.id) safetyRemovals.delete(m.id); }
 }
 
-const awardChat=require("./chat-xp")({withXpGuild,xpWait,xpTotal,levelOf,assess,policy,getPostgres:()=>postgres,queueDb,xpCooldown,save,getDb:()=>db,fileEntry,flushFile,applyRewards,levelAnnouncement});
+const awardChat=require("./chat-xp")({withXpGuild,withRewardMember,xpWait,xpTotal,levelOf,assess,policy,getPostgres:()=>postgres,queueDb,xpCooldown,save,getDb:()=>db,fileEntry,flushFile,applyRewards,levelAnnouncement});
 client.on("messageCreate", async (m) => {
   if (m.author.bot) return;
   if (!m.guild) {
@@ -3446,29 +3504,29 @@ client.on("messageCreate", async (m) => {
   }
 });
 
+// discord.js emits guildMemberAvailable instead of an update on a cache miss.
+function recentlyStartedBoost(member) {
+  const age = Date.now() - Number(member.premiumSince);
+  return age >= 0 && age <= 120_000;
+}
 client.on("guildMemberUpdate", async (o, n) => {
   const is = !!n.premiumSince;
   if (o.partial) {
-    // we don't know the old state: only hand out a missing booster role
+    // Only notify when the boost timestamp indicates a recent start.
     const cfg = G(n.guild.id).booster;
-    if (is && cfg.enabled && (cfg.roleId || cfg.perksRoleId)) await queueBoost(n, true, { notify: false });
+    if (is && cfg.enabled) await queueBoost(n, true, { notify: recentlyStartedBoost(n) });
     return;
   }
   if (!!o.premiumSince !== is) await queueBoost(n, is);
 });
 client.on("guildMemberAvailable", async (member) => {
-  if (member.premiumSince) await queueBoost(member, true, { notify: false });
+  if (member.premiumSince) await queueBoost(member, true, { notify: recentlyStartedBoost(member) });
 });
 client.on("guildMemberRemove", async (member) => {
   await membership(member,false);
   if (member.premiumSince) await queueBoost(member, false, { left: true });
 });
-client.on("guildMemberAdd", async (mem) => {
-  if(mem.premiumSince) await queueBoost(mem,true,{notify:false});
-  await membership(mem,true);
-  await reconcileRewardMember(mem.guild,mem.id,mem,true);
-  const cfg = pjCfg(mem.guild.id);
-  if (cfg.enabled && cfg.channelIds.length) runPingOnJoin(mem, cfg).catch((e) => console.error("[pingonjoin]", e.message));
+async function grantJoinedPerks(mem) {
   // joined a perks server: give the access role if they boost the main server
   try {
     for (const [gid, gd] of Object.entries(db.guilds)) {
@@ -3485,6 +3543,16 @@ client.on("guildMemberAdd", async (mem) => {
       }).catch((e) => console.error("[perks join]", e.code || e.name));
     }
   } catch (e) { console.error("[perks join]", e.message); }
+}
+client.on("guildMemberAdd", async (mem) => {
+  const perks = grantJoinedPerks(mem);
+  try {
+    if(mem.premiumSince) await queueBoost(mem,true,{notify:false});
+    await membership(mem,true);
+    await reconcileRewardMember(mem.guild,mem.id,mem,true);
+    const cfg = pjCfg(mem.guild.id);
+    if (cfg.enabled && cfg.channelIds.length) runPingOnJoin(mem, cfg).catch((e) => console.error("[pingonjoin]", e.message));
+  } finally { await perks; }
 });
 
 client.on("messageDelete", (m) => {
@@ -3686,7 +3754,7 @@ if (require.main === module) {
       if (stopping) return;
       stopping = draining = true;
       clearInterval(timer);
-      await Promise.allSettled([...inflight,...xpJobs.values(),...boostUpdates.values()]);
+      await Promise.allSettled([...inflight,...xpJobs.values(),...rewardMemberJobs.values(),...boostUpdates.values()]);
       while(boosterJobs.size||rosterRuns.size||rewardRuns.size) await new Promise(r=>setTimeout(r,50));
       await client.destroy();
       await dbTail;
