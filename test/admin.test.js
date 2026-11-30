@@ -410,3 +410,48 @@ test("chat earns XP with the existing cooldown and preserves numeric-string XP f
   await chat("new message");
   assert.equal(f.cfg.xp[ALEX].total, 345);
 });
+
+test("rank renders a member card and falls back to accurate text without attachments", async () => {
+  const f = fixture();
+  f.cfg.xp[ALEX] = { total: String(cumulative(4) + 255), last: 0 };
+  f.cfg.xp[NINA] = { total: cumulative(19) + 1625, last: 0 };
+  f.cfg.xp[OTHER] = { total: cumulative(20), last: 0 }; // Former member.
+  await f.run("rank");
+  const img = f.replies.at(-1).files[0];
+  assert.equal(img.name, "rank.png");
+  assert.equal(img.attachment.readUInt32BE(16), 1920);
+  assert.equal(img.attachment.readUInt32BE(20), 600);
+  f.msg.reply = async (p) => {
+    if (p.files) throw Object.assign(new Error("missing attach files"), { code: 50013 });
+    f.replies.push(p);
+  };
+  await f.run("rank", "<@" + NINA + ">");
+  assert.match(f.replies.at(-1).content, /Level \*\*19\*\* · 1625\/2855 XP · Rank #1/);
+  // A partial member roster must not make a lower position look authoritative.
+  f.guild.memberCount = 3;
+  f.guild.members.fetch = async () => { throw new Error("member roster unavailable"); };
+  await f.run("rank");
+  assert.match(f.replies.at(-1).content, /255\/380 XP · Rank unavailable/);
+});
+
+test("manual XP reconciles a failed reward on the next XP gain without needing a level up", async () => {
+  const f = fixture();
+  const target = f.members.get(NINA);
+  f.cfg.leveling = true;
+  f.cfg.xp[NINA] = { total: "100", last: 0, syncedRewardLevel: 5 };
+  f.cfg.levelRewards = { 1: ROLE };
+  target.roles.add = async () => { throw Object.assign(new Error("permission missing"), { code: 50013 }); };
+  await f.run("addxp", NINA, "15");
+  assert.equal(f.cfg.xp[NINA].total, 115);
+  assert.equal(f.cfg.xp[NINA].syncedRewardLevel, 1);
+  assert.equal(f.cfg.xp[NINA].rewardRetry, "reconcile");
+  target.roles.add = async (id) => { target.roles.cache.set(id, {}); };
+  const announcements = [];
+  const dispatch = client.listeners("messageCreate")[0];
+  await dispatch({ ...f.msg, author: target.user, member: target, content: "hello",
+    channel: { id: CHAN, send: async (payload) => announcements.push(payload) } });
+  assert.equal(levelOf(f.cfg.xp[NINA].total).level, 1);
+  assert.ok(target.roles.cache.has(ROLE));
+  assert.equal(f.cfg.xp[NINA].rewardRetry, undefined);
+  assert.match(announcements[0].content, /you earned/);
+});

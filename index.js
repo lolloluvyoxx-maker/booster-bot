@@ -741,19 +741,26 @@ async function caseReply(m, id, type, user, reason, extra = {}) {
 }
 
 async function renderRank(o) {
-  const W = 1920, CX = 52, CY = 52, CW = 1816, CH = 491, H = CH + 104, R = 1764, X0 = 591;
+  const W = 1920, CX = 52, CY = 52, CW = 1816, CH = 496, H = CH + 104, R = 1764, X0 = 591;
   const canvas = createCanvas(W, H), ctx = canvas.getContext("2d");
   const name = safe(o.name) || safe(o.username) || "user", uname = safe(o.username) || "user";
   paintCard(ctx, CX, CY, CW, CH);
   paintBorder(ctx, CX, CY, CW, CH);
 
   // avatar with pink ring
-  const AX = 328, AY = CY + CH / 2, AR = 162;
+  const AX = 328, AY = CY + CH / 2, AR = 160;
   ctx.save(); ctx.shadowColor = "rgba(255,45,138,0.6)"; ctx.shadowBlur = 40;
-  ctx.strokeStyle = C.pink; ctx.lineWidth = 12; ctx.beginPath(); ctx.arc(AX, AY, AR + 12, 0, Math.PI * 2); ctx.stroke(); ctx.restore();
+  ctx.strokeStyle = C.pink; ctx.lineWidth = 8; ctx.beginPath(); ctx.arc(AX, AY, AR + 12, 0, Math.PI * 2); ctx.stroke(); ctx.restore();
   ctx.save(); ctx.beginPath(); ctx.arc(AX, AY, AR, 0, Math.PI * 2); ctx.closePath(); ctx.clip();
   ctx.fillStyle = "#3a3a40"; ctx.fillRect(AX - AR, AY - AR, AR * 2, AR * 2);
-  try { const img = await getImage(o.avatar); ctx.drawImage(img, AX - AR, AY - AR, AR * 2, AR * 2); } catch {}
+  try {
+    if (!o.avatar) throw new Error("no avatar");
+    const img = await getImage(o.avatar);
+    ctx.drawImage(img, AX - AR, AY - AR, AR * 2, AR * 2);
+  } catch {
+    ctx.fillStyle = C.white; ctx.font = F("b", 100); ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText(name[0].toUpperCase(), AX, AY);
+  }
   ctx.restore();
 
   ctx.textBaseline = "middle"; ctx.textAlign = "left";
@@ -761,29 +768,36 @@ async function renderRank(o) {
   ctx.fillStyle = C.pink; ctx.beginPath(); ctx.arc(598, 143, 7, 0, Math.PI * 2); ctx.fill();
   ctx.fillStyle = C.head; ctx.font = F("m", 26); ctx.letterSpacing = "5px";
   ctx.fillText(fit(ctx, safe(o.guild).toUpperCase() || "SERVER", 700), 623, 144); ctx.letterSpacing = "0px";
-  ctx.fillStyle = C.white; ctx.font = F("b", 66); ctx.fillText(fit(ctx, name, 760), X0, 218);
+  ctx.fillStyle = C.white; ctx.font = F("b", 84); ctx.fillText(fit(ctx, name, 760), X0, 218);
   ctx.fillStyle = C.desc; ctx.font = F("r", 42); ctx.fillText(fit(ctx, "@" + uname, 760), X0, 296);
 
   // level + rank (top right)
   ctx.textAlign = "right";
-  ctx.font = F("b", 96); ctx.fillStyle = C.pink; ctx.fillText(String(o.level), R, 196);
+  ctx.font = F("b", 100); ctx.fillStyle = C.pink; ctx.fillText(String(o.level), R, 196);
   const lw = ctx.measureText(String(o.level)).width;
   ctx.font = F("m", 30); ctx.letterSpacing = "3px"; ctx.fillStyle = "#8b8b92"; ctx.fillText("LV.", R - lw - 18, 208); ctx.letterSpacing = "0px";
-  ctx.font = F("m", 30); ctx.letterSpacing = "2px"; ctx.fillStyle = C.white;
-  ctx.fillText(o.rank ? `RANK #${o.rank}` : "UNRANKED", R, 285); ctx.letterSpacing = "0px";
+  ctx.font = F("m", 38); ctx.letterSpacing = "2px"; ctx.fillStyle = C.desc;
+  ctx.fillText(o.rank === null ? "RANK UNAVAILABLE" : o.rank ? `RANK #${o.rank}` : "UNRANKED", R, 285); ctx.letterSpacing = "0px";
 
   // progress
   ctx.textAlign = "left"; ctx.font = F("m", 24); ctx.letterSpacing = "4px"; ctx.fillStyle = C.foot;
   ctx.fillText("PROGRESS", X0, 405); ctx.letterSpacing = "0px";
   ctx.textAlign = "right";
   ctx.font = F("r", 32); ctx.fillStyle = C.desc;
-  const tail = ` / ${o.need} XP`; ctx.fillText(tail, R, 402);
+  const tail = ` / ${o.need.toLocaleString("en-US")} XP`; ctx.fillText(tail, R, 402);
   const tw = ctx.measureText(tail).width;
-  ctx.font = F("b", 38); ctx.fillStyle = C.white; ctx.fillText(String(o.into), R - tw, 400);
-  const BX = X0, BW = R - X0, BY = 451, BH = 28;
-  ctx.fillStyle = "#2c2c32"; roundRect(ctx, BX, BY, BW, BH, 14); ctx.fill();
+  ctx.font = F("b", 38); ctx.fillStyle = C.white; ctx.fillText(o.into.toLocaleString("en-US"), R - tw, 400);
+  const BX = X0, BW = R - X0, BY = 448, BH = 36;
+  ctx.fillStyle = "#2c2c32"; roundRect(ctx, BX, BY, BW, BH, BH / 2); ctx.fill();
   const frac = Math.max(0, Math.min(1, o.into / o.need));
-  if (frac > 0) { ctx.fillStyle = C.pink; roundRect(ctx, BX, BY, Math.max(BH, BW * frac), BH, 14); ctx.fill(); }
+  if (frac > 0) {
+    const width = BW * frac;
+    const fill = ctx.createLinearGradient(BX, BY, BX + width, BY);
+    fill.addColorStop(0, C.pink); fill.addColorStop(1, "#ff56a0");
+    ctx.fillStyle = fill;
+    roundRect(ctx, BX, BY, width, BH, Math.min(BH / 2, width / 2));
+    ctx.fill();
+  }
   return canvas.toBuffer("image/png");
 }
 
@@ -1085,15 +1099,37 @@ async function applyRewards(member, g, level, remove = false, above = 0) {
   return { added, failed };
 }
 
+async function reconcileManualRewards(member, g, xp, level) {
+  if (xp.syncedRewardLevel > level) xp.syncedRewardLevel = level;
+  const { failed } = await applyRewards(member, g, level, true);
+  if (failed) xp.rewardRetry = "reconcile";
+  else delete xp.rewardRetry;
+  save();
+  return failed;
+}
+
 function levelAnnouncement(g, m, level, total) {
   const values = { user: `<@${m.author.id}>`, username: m.author.username, level, xp: total, server: m.guild.name };
   return g.levelMessage.replace(/\{(user|username|level|xp|server)\}/g, (_, key) => values[key]);
 }
 // leaderboard / rank order: only members still in the server with xp
-async function rankingOf(guild) {
-  const cache = guild.members.cache;
-  if (cache && guild.memberCount && cache.size < guild.memberCount * 0.9) await guild.members.fetch().catch(() => {});
-  const all = Object.entries(G(guild.id).xp).filter(([, u]) => u.total > 0).sort((x, y) => y[1].total - x[1].total);
+const rosterRequests = new WeakMap();
+async function rankingOf(guild, strict = false) {
+  let cache = guild.members.cache;
+  const all = Object.entries(G(guild.id).xp).flatMap(([id, u]) => {
+    const total = xpTotal(u?.total);
+    return total > 0 ? [[id, { ...u, total }]] : [];
+  }).sort((x, y) => y[1].total - x[1].total || x[0].localeCompare(y[0]));
+  if (all.length && guild.memberCount && (cache?.size ?? 0) < guild.memberCount && all.some(([id]) => !cache?.has(id))) {
+    let pending = rosterRequests.get(guild);
+    if (!pending) {
+      pending = guild.members.fetch().catch(() => null).finally(() => rosterRequests.delete(guild));
+      rosterRequests.set(guild, pending);
+    }
+    const fetched = await pending;
+    if (fetched) cache = fetched;
+    if (strict && (!fetched || fetched.size < guild.memberCount) && all.some(([id]) => !cache?.has(id))) return null;
+  }
   return cache && cache.size ? all.filter(([id]) => cache.has(id)) : all;
 }
 
@@ -2030,11 +2066,11 @@ def("levelreward", P.ManageGuild, async (m, a, p) => {
     const lvl = sub === "map" ? (/^[1-9]\d*$/.test(a[1] || "") ? Number(a[1]) : NaN) : parseInt(a[1], 10);
     const role = getRole(m, a.slice(2).join(" "));
     if (!lvl || lvl < 1 || lvl > 1000 || !role) return usage(m, p, `levelreward ${sub} <level> <@role>`);
+    if (role.id === m.guild.id) return err(m, "the everyone role cannot represent a level");
+    if (Object.entries(g.levelRewards).some(([level, id]) => id === role.id && Number(level) !== lvl)) {
+      return err(m, "that role is already mapped to a different level");
+    }
     if (sub === "map") {
-      if (role.id === m.guild.id) return err(m, "the everyone role cannot represent a level");
-      if (Object.entries(g.levelRewards).some(([level, id]) => id === role.id && Number(level) !== lvl)) {
-        return err(m, "that role is already mapped to a different level");
-      }
       if (g.levelRewards[lvl] && g.levelRewards[lvl] !== role.id) {
         return err(m, "this level already has a different reward role; remove that mapping first");
       }
@@ -2046,7 +2082,7 @@ def("levelreward", P.ManageGuild, async (m, a, p) => {
     g.levelRewards[lvl] = role.id; save();
     let n = 0;
     for (const [uid, u] of Object.entries(g.xp)) {
-      if (levelOf(u.total).level < lvl) continue;
+      if (levelOf(xpTotal(u.total)).level < lvl) continue;
       const mm = await m.guild.members.fetch(uid).catch(() => null);
       if (mm && !mm.roles.cache.has(role.id) && (await mm.roles.add(role).then(() => true).catch(() => false))) n++;
     }
@@ -2062,15 +2098,22 @@ def("levelreward", P.ManageGuild, async (m, a, p) => {
   return say(m, rewards.map(([l, r]) => `level **${l}** → ${roleLabel(m, r)}`).join("\n"));
 });
 def("rank", null, async (m, a) => {
-  const g = G(m.guild.id);
-  const user = a[0] ? await getUser(m, a[0]) : m.author;
-  if (!user) return err(m, "couldn't find that user");
-  const mem = await m.guild.members.fetch(user.id).catch(() => null);
-  const total = g.xp[user.id]?.total ?? 0;
-  const { level, into } = levelOf(total);
-  const pos = (await rankingOf(m.guild)).findIndex(([id]) => id === user.id) + 1;
-  return card(m, { custom: () => renderRank({ guild: m.guild.name, name: mem?.displayName ?? user.globalName ?? user.username,
-    username: user.username, avatar: avatarOf(user), level, into, need: need(level), rank: pos }) });
+  const mem = a[0] ? await getMember(m, a.join(" ")) : m.member;
+  const user = a[0] ? mem?.user : m.author;
+  if (!user || user.bot) return err(m, "choose a human member of this server");
+  const total = xpTotal(G(m.guild.id).xp[user.id]?.total) ?? 0;
+  const { level, into } = levelOf(total), next = need(level);
+  const ranking = total > 0 ? await rankingOf(m.guild, true) : [];
+  const rank = ranking === null ? null : ranking.findIndex(([id]) => id === user.id) + 1;
+  try {
+    const png = await renderRank({ guild: m.guild.name, name: mem?.displayName ?? user.globalName ?? user.username,
+      username: user.username, avatar: mem?.displayAvatarURL?.({ extension: "png", size: 256 }) ??
+        user.displayAvatarURL?.({ extension: "png", size: 256 }), level, into, need: next, rank });
+    return await m.reply({ files: [new AttachmentBuilder(png, { name: "rank.png" })],
+      allowedMentions: { parse: [], repliedUser: false } });
+  } catch {
+    return say(m, `<@${user.id}> · Level **${level}** · ${into}/${next} XP · ${rank === null ? "Rank unavailable" : rank ? `Rank #${rank}` : "Unranked"}`);
+  }
 });
 def(["leaderboard", "lb"], null, async (m) => {
   const ranking = await rankingOf(m.guild);
@@ -2229,10 +2272,12 @@ def("addxp", P.ManageGuild, async (m, a, p) => {
   if (!mem || isNaN(amt)) return usage(m, p, "addxp <@user> <amount>");
   if (Math.abs(amt) > 10_000_000) return err(m, "that amount is too big (max 10,000,000)");
   const g = G(m.guild.id), u = xpOf(g, mem.id);
-  u.total = Math.max(0, u.total + amt); save();
+  const previous = xpTotal(u.total);
+  if (previous === null) return err(m, "stored XP is invalid; use setlevel to repair it");
+  u.total = Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, previous + amt)); save();
   const { level, into } = levelOf(u.total);
-  await applyRewards(mem, g, level, true);
-  ok(m, `${mem} is now **level ${level}** with ${into} xp.`);
+  const failed = await reconcileManualRewards(mem, g, u, level);
+  ok(m, `${mem} is now **level ${level}** with ${into} xp.${failed ? " Some roles could not be updated; I’ll retry on their next XP gain." : ""}`);
 });
 def("setlevel", P.ManageGuild, async (m, a, p) => {
   const mem = await getMember(m, a[0]);
@@ -2240,9 +2285,10 @@ def("setlevel", P.ManageGuild, async (m, a, p) => {
   if (!mem || isNaN(lvl) || lvl < 0) return usage(m, p, "setlevel <@user> <level>");
   if (lvl > 1000) return err(m, "max level is 1000");
   const g = G(m.guild.id);
-  xpOf(g, mem.id).total = cumulative(lvl); save();
-  await applyRewards(mem, g, lvl, true);
-  ok(m, `${mem} is now **level ${lvl}** with 0 xp.`);
+  const u = xpOf(g, mem.id);
+  u.total = cumulative(lvl); save();
+  const failed = await reconcileManualRewards(mem, g, u, lvl);
+  ok(m, `${mem} is now **level ${lvl}** with 0 xp.${failed ? " Some roles could not be updated; I’ll retry on their next XP gain." : ""}`);
 });
 def("resetxp", P.ManageGuild, async (m, a, p) => {
   const g = G(m.guild.id);
@@ -3539,9 +3585,10 @@ client.on("messageCreate", async (m) => {
     const leveledUp = after > before;
     if (leveledUp || u.rewardRetry) {
       const alreadyEarned = Math.min(u.syncedRewardLevel ?? 0, before);
-      const { added, failed } = await applyRewards(m.member, g, after, false, alreadyEarned);
+      const reconcile = u.rewardRetry === "reconcile";
+      const { added, failed } = await applyRewards(m.member, g, after, reconcile, reconcile ? 0 : alreadyEarned);
       if (g.xp[m.author.id] === u) {
-        if (failed) u.rewardRetry = true; else delete u.rewardRetry;
+        if (failed) u.rewardRetry = reconcile ? "reconcile" : true; else delete u.rewardRetry;
         save();
       }
       if (!leveledUp && !added.length) return;
