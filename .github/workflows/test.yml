@@ -1,0 +1,29 @@
+name: Bot checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    name: Node and PostgreSQL tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: tester
+          POSTGRES_DB: testbot
+          POSTGRES_PASSWORD: local-test-only
+        ports:
+          - 5432:5432
+        options: --health-cmd pg_isready --health-interval 3s --health-timeout 3s --health-retries 15
+    env:
+      TEST_DATABASE_URL: postgresql://tester:local-test-only@localhost:5432/testbot
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: npm ci
+      - run: npm test

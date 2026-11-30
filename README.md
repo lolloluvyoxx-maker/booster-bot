@@ -93,13 +93,52 @@ To use a second server for perks, invite the bot there, then run `,booster perks
 
 <!-- coderabbit-ai-generated-section:v1:484bba6669c87b4a7523e985a9dee0a35dba9ec8ff7072fd0633fc95f23fc147 -->
 
-Manual `,booster sync` grants missing roles. With a separate perks server and a manageable access role configured, `,booster sweep` restores missing access for active boosters and kicks ineligible members from the perks server, even if they never held the access role. Bots, the bot owner, the perks server owner, perks server administrators, and members with a configured exempt role in the main server are protected. The bot needs **Kick Members** in the perks server and a role above the members it can kick. The sweep does not kick if a member scan fails, and it checks each candidate again before kicking. A perks server shared by multiple Booster configurations is not eligible for kicks.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:6a422fd4d5af9d333ef4856744b34bfd632c3b324352ebd8f395d0832b3fdc5c -->
+
+Manual `,booster sync` grants missing roles. **`,booster sweep` only previews** candidate IDs and the reason. Use `,booster sweep confirm` to run the check and start or continue the grace period. Real runs require a dedicated, editable access role, Kick Members in the perks guild and a writable Booster or moderation log in the source guild. The caller setting up the link must administer both servers, or be the configured bot owner. **After upgrading, run `,booster access <role ID>` again** to authorize the existing binding. Same-guild, shared, managed and privileged access roles are rejected.
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:f2827664e2382d0e57a2f079f853c00a5f612d223706e01991e20fc764ae9905 -->
+
+The first confirmed observation of ineligibility starts a **24-hour** grace. `,booster grace <1–720>` changes it in hours. Boosting again cancels pending removal. A complete scan checks both guilds before kicking; each candidate is checked again just before the request. Bots, owners, administrators and exempt members are protected. Use `,booster exempt add @role` in the main guild or `,booster protect add user|role <ID>` for additional exemptions (role IDs refer to the perks guild). The default breaker stops a run with more than **5 candidates or 10% of the perks guild**, even during grace. Change limits with `,booster limits <count 1–20> <percent 1–25>`. Check `,booster doctor` for requested intents, permissions, missing roles and last runs. A Discord kick cannot be rolled back; an API disconnect can leave its recorded outcome unconfirmed. Enable `,booster dm on` to notify newly pending members in runs below the breaker thresholds. A closed DM does not change eligibility.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Existing installations continue periodic role reconciliation until explicitly opting in to kicks with `,booster autosweep on`. Once enabled, automatic kicks run at startup and every 15 minutes while Booster is enabled. Use `,booster autosweep off` to stop the periodic job.
 
 <!-- /coderabbit-ai-generated:v1 -->
 
-Run `,levelling status [@member]` to see whether chat XP is enabled, the current XP, and how long remains before the next eligible message. Run `,levelling on` to enable XP after an import if it is off. Ordinary messages grant 15–25 XP once per member per cooldown: 60 seconds by default, adjustable with `,levelling cooldown <5–300>`. Enable **Message Content Intent** for message processing. The bot needs **Manage Roles** and a higher role than the reward to give a level reward.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:4f0bb3383c8bf7a50bf0f13611d842e8dd93beabe3048935f53a9b8aca23261f -->
+
+### XP, rewards and rankings
+
+- `,levelling on|off`, `,levelling status [@member]`, `,levelling doctor`: enable chat XP, inspect cooldown and diagnose delivery. Enable **Message Content** and **Server Members** intents in the Developer Portal. The bot requests both at startup. In both guilds grant **Manage Roles** and place the bot above its managed roles; allow **View Channel / Send Messages / Attach Files** where appropriate.
+- Level L costs **5L² + 50L + 100 XP** to reach L+1. Defaults: 15–25 XP per ordinary message, once every 60 seconds; consecutive copies of the last awarded text within 120 seconds do not earn XP. Bot, webhook, system and recognized command messages are excluded. The duplicate digest is held in a bounded memory cache; the PostgreSQL cooldown survives restarts.
+- `,levelling cooldown <5–300>`; `,levelling config range <min> <max>` (1–1000); `config length <1–1000>`; `config duplicate <0–3600>` seconds; `config exclude channel|role <ID> on|off`; `config multiplier channel|role <ID> <0.1–10>` or `config multiplier boost <0.1–10>`. Use the full `,levelling config` prefix for each. Highest matching role multiplier × channel multiplier × booster multiplier; round once, minimum 1 XP.
+- `,levelreward mode stack|replace`: stack is the default. Replace keeps the highest eligible mapped role. Only configured reward IDs are managed. A confirmed sync preserves previous progress; routine awards do not backfill below the recovered floor. Rejoining restores the configured rewards. Reconciliation runs every five minutes, in batches, and after relevant Discord role events. Failed periodic attempts back off up to six hours.
+- `,rank [@member]`, `,lb` and `,leaderboard` show the active guild leaderboard; ties use ascending user ID. PostgreSQL ranking waits for roster verification. Pages are cached for three seconds. Former members are retained by default; `,levelling purge <days>` allows removal of XP after a verified absence (0 disables, PostgreSQL roster job). History is retained.
+- Slash equivalents: `/rank`, `/leaderboard`, `/levelling status|config|doctor`. Install with the bot and `applications.commands` scopes. Configuration, history and undo require **Manage Server** or the configured bot owner. Use `,levelling history @member` for the latest ten XP changes and `,levelling undo @member` to reverse the most recent outstanding manual delta while preserving intervening chat XP.
+- `,lbread apply` and `,levelling sync` never reduce existing XP. `,lbread export` sends the roster CSV by DM; open DMs before running it.
+
+### Upgrade and rollback on Railway
+
+1. Run `,db export` and retain the private backup. **Stop all old bot replicas before the first migration**: previous versions do not take the advisory lock. Set `DATABASE_URL` on the bot service; use one replica with a direct/session PostgreSQL connection. Transaction-pooling proxies cannot hold a session lease. Use `CONFIG_PATH` if seeding an empty database from a file.
+2. Start the updated bot. In one transaction it snapshots the old JSON in `xx_pre_rows_backup` and imports XP and Booster state. Subsequent starts hydrate from normalized rows; they do not reseed or reimport the snapshot. Invalid XP aborts migration. Keep the database user able to create tables, functions, triggers and indexes in its dedicated schema. A second bot cannot start while the lease is held.
+3. Use `,levelling doctor`, `,booster doctor` and a dry sweep before enabling scheduled kicks. `member_xp` stores committed awards, with SQL cooldown and an append-only XP ledger. Separate Booster tables store configuration, per-member status and kick audits. A file-only installation is intended for one process; use PostgreSQL on Railway.
+4. **Rollback to the pre-migration point:** export the current data first, then stop every replica. From this repository run `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f sql/rollback.sql` against the same database/schema, then deploy the old commit. This explicitly discards post-migration progress in that database. If that progress must be retained, restore into a separate database and reconcile the new export before switching. External Discord role changes and kicks are outside this rollback.
+
+### CI and licensing
+
+`npm ci && npm test` runs on pushes and pull requests with PostgreSQL and FFmpeg. Locally, set `TEST_DATABASE_URL` to a disposable PostgreSQL database where the test user can create schemas. On GitHub select **Node and PostgreSQL tests** as a required status check for the protected branch. Fonts: [Poppins OFL](licenses/Poppins-OFL.txt); application code: [LICENSE](LICENSE).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 

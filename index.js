@@ -29,7 +29,7 @@ const { readLevelHistory } = require("./level-history");
 const { openPostgres } = require("./postgres-store");
 const { gzip, gunzip } = require("node:zlib");
 const { promisify } = require("node:util");
-const { listBoostMembers, freshBoostMember } = require("./booster-sync");
+const { listBoostMembers, freshBoostMember, guardedSweep } = require("./booster-sync");
 
 
 
@@ -49,7 +49,7 @@ function readFileDb() {
   catch (e) { if (e.code === "ENOENT") return emptyDb(); throw e; }
 }
 let db = process.env.DATABASE_URL && require.main === module ? emptyDb() : readFileDb();
-let postgres, dirty = false;
+let postgres, dirty = false, draining=false;
 const save = () => { dirty = true; };
 let dbTail = Promise.resolve();
 function queueDb(fn) {
@@ -60,7 +60,7 @@ function queueDb(fn) {
 function flushFile() {
   if (!dirty) return true;
   try {
-    fs.writeFileSync(DB_PATH + ".tmp", JSON.stringify(db, null, 2), { mode: 0o600 });
+    fs.writeFileSync(DB_PATH + ".tmp", JSON.stringify(db, null, 2), { mode: 0o600, flush:true });
     fs.renameSync(DB_PATH + ".tmp", DB_PATH);
     dirty = false;
     return true;
@@ -79,40 +79,36 @@ function flush() {
   return pendingFlush;
 }
 
-async function commitXp(id, state, next) {
-  const failure = () => new LevelSyncError("Couldn't save the XP database. No sync changes were applied; check storage and try again.");
-  const old = state.xp;
-  if (!postgres) {
-    const wasDirty = dirty;
-    state.xp = next; save();
-    if (!flushFile()) { state.xp = old; dirty = wasDirty; throw failure(); }
-    return;
-  }
-  // Snapshot the proposed XP before the write. Apply it to live state only after PostgreSQL accepts it.
-  const updates = Object.entries(next).filter(([uid, xp]) => xp !== old[uid]);
-  await queueDb(async () => {
-    const live = state.xp;
-    const pending = updates.map(([uid, xp]) => {
-      const current = live[uid];
-      const total = current?.total ?? 0;
-      return [uid, { ...xp, ...current, total: Math.max(xp.total, total),
-        syncedRewardLevel: Math.max(xp.syncedRewardLevel, current?.syncedRewardLevel ?? 0) }, current, total];
-    });
-    try {
-      await postgres.write({ ...db, guilds: { ...db.guilds, [id]: { ...state, xp: {
-        ...live, ...Object.fromEntries(pending.map(([uid, xp]) => [uid, xp])),
-      } } } });
-    } catch (e) { console.error("[postgres sync]", e.code || e.name); throw failure(); }
-    for (const [uid, xp, previous, total] of pending) {
-      const current = state.xp[uid];
-      if ((!current && (previous || live !== state.xp)) || (current && current.total < total)) continue;
-      state.xp[uid] = { ...xp, ...current, total: Math.max(xp.total, current?.total ?? 0),
-        syncedRewardLevel: Math.max(xp.syncedRewardLevel, current?.syncedRewardLevel ?? 0) };
-    }
-    save(); // Persist any changes that arrived during the write.
-  });
+async function durable() {
+  do { if (!await flush()) throw new Error("Storage write failed"); } while (dirty);
 }
-
+const xpJobs = new Map();
+function withXpGuild(id, action) {
+  const job = (xpJobs.get(id) || Promise.resolve()).catch(()=>{}).then(action);
+  xpJobs.set(id,job);
+  return job.finally(()=>{ if(xpJobs.get(id)===job) xpJobs.delete(id); });
+}
+// Caller serializes XP mutations per guild. Swap only after durable success.
+async function commitXp(id,state,next,meta={source:"sync"}) {
+  const old=state.xp;
+  if(postgres){
+    await queueDb(async()=>{
+      try{await postgres.write({...db,guilds:{...db.guilds,[id]:{...state,xp:next}}},meta);}
+      catch(e){console.error("[xp commit]",e.code||e.name);throw new LevelSyncError("Couldn't save the XP database. No sync changes were applied.");}
+      state.xp=next;
+    });return;
+  }
+  const ledger=db.xpLedger??=[], size=ledger.length;
+  for(const uid of new Set([...Object.keys(next),...Object.keys(old)])){
+    const before=xpTotal(old[uid]?.total??0),total=xpTotal(next[uid]?.total??0);
+    if(before!==total && before!==null && total!==null)ledger.push(fileEntry(id,uid,total-before,total,meta));
+  }
+  const wasDirty=dirty;state.xp=next;save();
+  if(!flushFile()){ledger.length=size;state.xp=old;dirty=wasDirty;throw new LevelSyncError("Couldn't save the XP database. No sync changes were applied.");}
+}
+function fileEntry(guild_id,user_id,delta,total,{source,actor,reason=source,undo}){
+  return {id:require("node:crypto").randomUUID(),guild_id,user_id,at:new Date().toISOString(),delta,total,source,actor,reason,undo_of:undo};
+}
 const DEFAULTS = () => ({
   prefix: ",", modlog: null, immuneRoles: [], dmOnAction: true, requireReason: false,
   leveling: false, levelCooldown: 60, levelChannel: null, levelMessage: "{user} reached level **{level}**",
@@ -740,10 +736,18 @@ async function caseReply(m, id, type, user, reason, extra = {}) {
   return m.reply({ files: [new AttachmentBuilder(buf, { name: "case.png" })], allowedMentions: { parse: [], repliedUser: false } }).catch((e) => { console.error("[case send]", e.message); return null; });
 }
 
+const {renderLimited,cached:rankCache}=require("./rank-service");
+async function rankAvatar(url) {
+  if (url.startsWith("data:image/")) return loadImage(url); // local preview
+  const hit=imgCache.get(url);if(hit && Date.now()-hit.t<600000)return hit.img;
+  const img=await loadImage(await discordAttachment(url,2*1024*1024,2500));
+  imgCache.set(url,{img,t:Date.now()});if(imgCache.size>300)imgCache.delete(imgCache.keys().next().value);return img;
+}
 async function renderRank(o) {
   const W = 1920, CX = 52, CY = 52, CW = 1816, CH = 496, H = CH + 104, R = 1764, X0 = 591;
   const canvas = createCanvas(W, H), ctx = canvas.getContext("2d");
-  const name = safe(o.name) || safe(o.username) || "user", uname = safe(o.username) || "user";
+  const printable=v=>String(v||"").replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu,"").trim();
+  const name = printable(o.name) || printable(o.username) || "user", uname = printable(o.username) || "user";
   paintCard(ctx, CX, CY, CW, CH);
   paintBorder(ctx, CX, CY, CW, CH);
 
@@ -755,11 +759,11 @@ async function renderRank(o) {
   ctx.fillStyle = "#3a3a40"; ctx.fillRect(AX - AR, AY - AR, AR * 2, AR * 2);
   try {
     if (!o.avatar) throw new Error("no avatar");
-    const img = await getImage(o.avatar);
+    const img = await rankAvatar(o.avatar);
     ctx.drawImage(img, AX - AR, AY - AR, AR * 2, AR * 2);
   } catch {
     ctx.fillStyle = C.white; ctx.font = F("b", 100); ctx.textAlign = "center"; ctx.textBaseline = "middle";
-    ctx.fillText(name[0].toUpperCase(), AX, AY);
+    ctx.fillText([...name][0].toUpperCase(), AX, AY);
   }
   ctx.restore();
 
@@ -862,10 +866,11 @@ const avatarOf = (u) => u.displayAvatarURL({ extension: "png", size: 256 });
 
 async function lbPayload(guild, client, page, ownerId, all = null) {
   const g = G(guild.id);
-  all ??= await rankingOf(guild);
-  const pages = Math.max(1, Math.ceil(all.length / 10));
+  const result=postgres ? await rankCache("page:"+guild.id+":"+page,()=>postgres.page(guild.id,(page-1)*10)) : null;
+  all ??= result?.rows ?? await rankingOf(guild);
+  const pages = Math.max(1, Math.ceil((result?.total ?? all.length) / 10));
   page = Math.min(Math.max(page || 1, 1), pages);
-  const blocks = await Promise.all(all.slice((page - 1) * 10, page * 10).map(async ([id, u], i) => {
+  const blocks = await Promise.all((result ? all : all.slice((page - 1) * 10, page * 10)).map(async ([id, u], i) => {
     const usr = await client.users.fetch(id).catch(() => null);
     return { lb: { rank: (page - 1) * 10 + i + 1, name: usr?.username ?? "unknown user", level: levelOf(u.total).level, xp: u.total,
       avatar: usr ? usr.displayAvatarURL({ extension: "png", size: 128 }) : null } };
@@ -1042,49 +1047,22 @@ const pushSnipe = (map, ch, v) => {
 };
 
 // leveling math
-const need = (l) => 5 * l * l + 50 * l + 100;
-function cumulative(l) {
-  if (l <= 0) return 0;
-  const factors = [l - 1, l, 2 * l - 1];
-  factors[factors.findIndex((n) => n % 2 === 0)] /= 2;
-  factors[factors.findIndex((n) => n % 3 === 0)] /= 3;
-  return 5 * factors.reduce((a, n) => a * n, 1) + 25 * l * (l - 1) + 100 * l;
-}
-const levelOf = (total) => {
-  if (!Number.isSafeInteger(total) || total < 0) return { level: 0, into: 0 };
-  let low = 0, high = 1;
-  while (cumulative(high) <= total) high *= 2;
-  while (high - low > 1) {
-    const mid = Math.floor((low + high) / 2);
-    if (cumulative(mid) <= total) low = mid; else high = mid;
-  }
-  return { level: low, into: total - cumulative(low) };
-};
-const xpOf = (g, uid) => (g.xp[uid] ||= { total: 0, last: 0 });
-const xpCooldown = (g) => Number.isInteger(g.levelCooldown) && g.levelCooldown >= 5 && g.levelCooldown <= 300 ? g.levelCooldown : 60;
-const xpTotal = (value) => {
-  const n = typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
-  return Number.isSafeInteger(n) && n >= 0 ? n : null;
-};
-const xpWait = (g, xp, now) => {
-  const elapsed = xp?.last > 0 ? now - xp.last : Infinity;
-  return elapsed >= 0 ? Math.max(0, xpCooldown(g) * 1000 - elapsed) : 0;
-};
-
-// give reward roles up to `level`; with remove=true also take away the ones above it
+const {need,cumulative,levelOf,xpOf,xpCooldown,xpTotal,xpWait}=require("./levelling");
+const {policy,assess,configure}=require("./levelling");
+const {desiredChanges,nextRetry}=require("./reward-reconcile");
+const privilegedRole=role=>[P.Administrator,P.ManageGuild,P.ManageRoles,P.ManageChannels,P.ManageWebhooks,P.BanMembers,P.KickMembers,P.ModerateMembers].some(p=>role?.permissions?.has(p));
 async function applyRewards(member, g, level, remove = false, above = 0) {
   const entries = Object.entries(g.levelRewards);
   if (!entries.length) return { added: [], failed: false };
   if (!member) return { added: [], failed: true };
   const added = [];
   let failed = false;
-  for (const [lvl, roleId] of entries) {
-    const has = member.roles.cache.has(roleId);
+  for (const {id:roleId,add} of desiredChanges(g.levelRewards,level,member.roles.cache,{replace:g.rewardMode==="replace",remove,above})) {
     try {
-      if (level >= Number(lvl) && Number(lvl) > above && !has) {
-        await member.roles.add(roleId);
-        added.push(roleId);
-      } else if (remove && level < Number(lvl) && has) await member.roles.remove(roleId);
+      const role=member.guild?.roles.cache.get(roleId);
+      if (privilegedRole(role) || role?.managed || role?.editable===false || roleId===member.guild?.id) throw Object.assign(new Error(),{code:"ROLE_UNMANAGEABLE"});
+      if(add){await member.roles.add(roleId);added.push(roleId);}
+      else if(!failed) await member.roles.remove(roleId);
     } catch (e) {
       failed = true;
       console.error("[level reward]", roleId, e.code || e.name);
@@ -1254,7 +1232,11 @@ function minorCheck(text, dbg) {
 //  Commands
 // ---------------------------------------------------------------------
 const cmds = new Map();
-const def = (names, perm, fn) => { for (const n of [].concat(names)) cmds.set(n, { perm, fn, name: [].concat(names)[0] }); };
+const def = (names, perm, fn) => {
+  if (["addxp","setlevel","resetxp","lbread"].includes(names)) {
+    const handler=fn; fn=(m,a,p)=>withXpGuild(m.guild.id,async()=>{const v=await handler(m,a,p);await durable();return v});
+  }
+  for (const n of [].concat(names)) cmds.set(n, { perm, fn, name: [].concat(names)[0] }); };
 registerMusic(client, { def, card, err, usage });
 
 function commandCard(m, p, cat, row) {
@@ -1936,7 +1918,12 @@ async function runLevelSync(m, p, preview, source) {
             throw new LevelSyncError("Access to the source channel changed. No sync changes were saved.");
           }
           job.cancellable = false;
-          return commitXp(id, state, next);
+          const changes=Object.entries(next).filter(([uid,row])=>row!==state.xp[uid]);
+          return withXpGuild(id, () => {
+            const merged={...state.xp};
+            for(const [uid,row] of changes){const live=merged[uid]; merged[uid]={...row,...live,total:Math.max(row.total,live?.total??0),syncedRewardLevel:Math.max(row.syncedRewardLevel??0,live?.syncedRewardLevel??0)};}
+            return commitXp(id,state,merged,{source:"sync",actor:m.author.id});
+          });
         },
       });
     } catch (e) {
@@ -1982,6 +1969,35 @@ async function runLevelSync(m, p, preview, source) {
 def(["leveling", "levelling"], P.ManageGuild, async (m, a, p) => {
   const g = G(m.guild.id);
   const v = (a[0] || "").toLowerCase();
+  if(v==="history"||v==="undo"){
+    const mem=await getMember(m,a[1]);if(!mem)return usage(m,p,"levelling "+v+" <member>");
+    const gid=m.guild.id,uid=mem.id,rows=()=> (db.xpLedger||[]).filter(e=>e.guild_id===gid&&e.user_id===uid).reverse();
+    if(v==="history"){
+      const entries=postgres?await postgres.history(gid,uid):rows().slice(0,10);
+      return say(m,entries.map(e=>`${new Date(e.at).toISOString()} · ${e.source} · ${e.delta} XP → ${e.total} · ${e.actor||"system"} · ${String(e.reason||e.source).slice(0,50)}`).join("\n")||"No XP history recorded.");
+    }
+    return withXpGuild(gid,async()=>{
+      const all=postgres?[]:rows(), e=postgres?await postgres.lastManual(gid,uid):all.find(x=>["addxp","setlevel","resetxp"].includes(x.source)&&!all.some(r=>r.undo_of===x.id));
+      if(!e)return info(m,"No manual change left to undo");
+      const record=g.xp[uid]||{last:0,total:0}, total=xpTotal(record.total)-Number(e.delta);
+      if(xpTotal(record.total)===null||!Number.isSafeInteger(total)||total<0)return err(m,"cannot reverse this change without invalid XP");
+      const updated={...record,total,rewardRetry:"reconcile"};
+      await commitXp(gid,g,{...g.xp,[uid]:updated},{source:"undo",actor:m.author.id,undo:e.id,reason:"reverse last manual change"});
+      await reconcileManualRewards(mem,g,updated,levelOf(total).level);return ok(m,"Reversed manual change; total XP: "+total);
+    });
+  }
+  if(v==="purge"){
+    if(a.length!==2 || !/^(?:0|[1-9]\d{0,2})$/.test(a[1]))return usage(m,p,"levelling purge <0–999 days; 0 disables>");
+    g.purgeDays=Number(a[1]);save();return ok(m,"Confirmed former members: purge after "+g.purgeDays+" days (0 = retain)");
+  }
+  if(v==="config"){
+    if(a.length===1)return say(m,JSON.stringify(policy(g)));
+    const next=configure(policy(g),a.slice(1));if(!next)return usage(m,p,"levelling config range|min (length)|duplicate|exclude|multiplier — see README");
+    g.xpPolicy=next;save();await durable();return ok(m,"XP configuration saved");
+  }
+  if(v==="doctor")return say(m,["Storage: "+(postgres?"PostgreSQL":"local file"),"XP enabled: "+g.leveling,
+    "Manage Roles: "+!!m.guild.members.me?.permissions?.has(P.ManageRoles),"Unmanageable reward levels: "+(Object.entries(g.levelRewards).filter(([,id])=>!m.guild.roles.cache.get(id)?.editable).map(([n])=>n).join(", ")||"none"),
+    "Pending role retries: "+Object.values(g.xp).filter(u=>u.rewardRetry).length].join("\n"));
   if (v === "sync") {
     const args = a.slice(1);
     if (args.length === 1 && args[0].toLowerCase() === "cancel") {
@@ -2015,7 +2031,7 @@ def(["leveling", "levelling"], P.ManageGuild, async (m, a, p) => {
     const stats = total === null ? "the stored XP value is invalid" : `**${total} XP** • level **${levelOf(total).level}**`;
     const wait = Math.ceil(xpWait(g, current, Date.now()) / 1000);
     return say(m, [
-      `Leveling is **${g.leveling ? "on" : "off"}**. Ordinary messages earn 15–25 XP once every **${xpCooldown(g)}s** per member.`,
+      `Leveling is **${g.leveling ? "on" : "off"}**. Ordinary messages earn ${policy(g).min}–${policy(g).max} XP once every **${xpCooldown(g)}s** per member.`,
       `<@${target.id}>: ${stats}.`,
       g.leveling ? (wait ? `Next XP in **${wait}s**.` : "Ready to earn XP on the next eligible message.")
         : `Use \`${p}levelling on\` to start earning XP.`,
@@ -2031,7 +2047,7 @@ def(["leveling", "levelling"], P.ManageGuild, async (m, a, p) => {
   if (v !== "on" && v !== "off") return usage(m, p, "levelling <status|on|off|cooldown|sync>");
   g.leveling = v === "on";
   save();
-  return ok(m, g.leveling ? `leveling **enabled** — 15–25 XP per eligible message every **${xpCooldown(g)}s**` : "leveling **disabled**");
+  return ok(m, g.leveling ? `leveling **enabled** — ${policy(g).min}–${policy(g).max} XP per eligible message every **${xpCooldown(g)}s**` : "leveling **disabled**");
 });
 def("levelchannel", P.ManageGuild, async (m, a, p) => {
   const g = G(m.guild.id);
@@ -2056,10 +2072,15 @@ def("levelmessage", P.ManageGuild, async (m, a) => {
 def("levelreward", P.ManageGuild, async (m, a, p) => {
   const g = G(m.guild.id);
   const sub = (a[0] || "list").toLowerCase();
+  if(sub==="mode"){
+    if(!["stack","replace"].includes(a[1])) return usage(m,p,"levelreward mode <stack|replace>");
+    g.rewardMode=a[1]; save(); return ok(m,"Reward mode: "+a[1]);
+  }
   if (sub === "add" || sub === "map") {
-    const lvl = sub === "map" ? (/^[1-9]\d*$/.test(a[1] || "") ? Number(a[1]) : NaN) : parseInt(a[1], 10);
+    const lvl = /^[1-9]\d*$/.test(a[1] || "") ? Number(a[1]) : NaN;
     const role = getRole(m, a.slice(2).join(" "));
     if (!lvl || lvl < 1 || lvl > 1000 || !role) return usage(m, p, `levelreward ${sub} <level> <@role>`);
+    if(privilegedRole(role))return err(m,"privileged roles cannot be level rewards");
     if (role.id === m.guild.id) return err(m, "the everyone role cannot represent a level");
     if (Object.entries(g.levelRewards).some(([level, id]) => id === role.id && Number(level) !== lvl)) {
       return err(m, "that role is already mapped to a different level");
@@ -2097,12 +2118,12 @@ def("rank", null, async (m, a) => {
   if (!user || user.bot) return err(m, "choose a human member of this server");
   const total = xpTotal(G(m.guild.id).xp[user.id]?.total) ?? 0;
   const { level, into } = levelOf(total), next = need(level);
-  const ranking = total > 0 ? await rankingOf(m.guild, true) : [];
-  const rank = ranking === null ? null : ranking.findIndex(([id]) => id === user.id) + 1;
+  const ranking = !postgres && total > 0 ? await rankingOf(m.guild, true) : [];
+  const rank = postgres ? (rosterReady.has(m.guild.id) ? await rankCache("rank:"+m.guild.id+":"+user.id,()=>postgres.rank(m.guild.id,user.id)) : null) : ranking === null ? null : ranking.findIndex(([id]) => id === user.id) + 1;
   try {
-    const png = await renderRank({ guild: m.guild.name, name: mem?.displayName ?? user.globalName ?? user.username,
+    const png = await renderLimited(m.author.id,()=>renderRank({ guild: m.guild.name, name: mem?.displayName ?? user.globalName ?? user.username,
       username: user.username, avatar: mem?.displayAvatarURL?.({ extension: "png", size: 256 }) ??
-        user.displayAvatarURL?.({ extension: "png", size: 256 }), level, into, need: next, rank });
+        user.displayAvatarURL?.({ extension: "png", size: 256 }), level, into, need: next, rank }));
     return await m.reply({ files: [new AttachmentBuilder(png, { name: "rank.png" })],
       allowedMentions: { parse: [], repliedUser: false } });
   } catch {
@@ -2110,8 +2131,9 @@ def("rank", null, async (m, a) => {
   }
 });
 def(["leaderboard", "lb"], null, async (m) => {
-  const ranking = await rankingOf(m.guild);
-  if (!ranking.length) return info(m, "no xp data yet");
+  if(postgres && !rosterReady.has(m.guild.id)) return info(m,"member roster is being verified; retry shortly");
+  const ranking = postgres ? null : await rankingOf(m.guild);
+  if (ranking && !ranking.length) return info(m, "no xp data yet");
   const payload = await lbPayload(m.guild, m.client, 1, m.author.id, ranking);
   return m.reply({ ...payload, allowedMentions: { parse: [], repliedUser: false } }).catch((e) => console.error("[lb]", e.message));
 });
@@ -2210,8 +2232,9 @@ def("lbread", P.ManageGuild, async (m, a, p) => {
   if (exporting) {
     const csv = Buffer.from(xpExport(members, g), "utf8");
     if (csv.length > (m.guild.maximumUploadLimit || 10 * 1024 * 1024)) return err(m, "the CSV exceeds the server’s upload limit");
-    return m.reply({ files: [new AttachmentBuilder(csv, { name: "leaderboard.csv" })],
-      allowedMentions: { parse: [], repliedUser: false } });
+    try {await m.author.send({files:[new AttachmentBuilder(csv,{name:"leaderboard.csv"})],allowedMentions:{parse:[]}});}
+    catch{return err(m,"could not send the CSV; enable DMs and retry");}
+    return say(m,"Sent the XP roster privately.");
   }
   const rows = new Map(), conflicts = new Set(), skipped = parsed?.invalid.map(() => "invalid format") || [];
   if (roles) {
@@ -2236,8 +2259,14 @@ def("lbread", P.ManageGuild, async (m, a, p) => {
   }
   if (!rows.size) return info(m, skipped.length ? `no XP to import; ${skipped.length} invalid, ambiguous, or conflicting rows` : "no members with a level role and missing XP");
   if (apply) {
-    for (const [id, r] of rows) xpOf(g, id).total = r.total;
-    save();
+    const next = {...g.xp};
+    for (const [id,r] of rows) {
+      const old=g.xp[id], total=xpTotal(old?.total ?? 0);
+      if (total===null) return err(m,"invalid stored XP; import cancelled");
+      r.total=Math.max(total,r.total);
+      if (r.total>total || !old) next[id]={last:0,...old,total:r.total};
+    }
+    await commitXp(m.guild.id,g,next,{source:"import",actor:m.author.id});
   }
   const entries = [...rows.values()];
   const details = entries.slice(0, 5).map(({ mem, total, held, estimated }) => ({
@@ -2262,37 +2291,40 @@ def("lbread", P.ManageGuild, async (m, a, p) => {
 
 def("addxp", P.ManageGuild, async (m, a, p) => {
   const mem = await getMember(m, a[0]);
-  const amt = parseInt(a[1], 10);
+  const amt = /^-?\d+$/.test(a[1]) ? Number(a[1]) : NaN;
   if (!mem || isNaN(amt)) return usage(m, p, "addxp <@user> <amount>");
   if (Math.abs(amt) > 10_000_000) return err(m, "that amount is too big (max 10,000,000)");
-  const g = G(m.guild.id), u = xpOf(g, mem.id);
+  const g = G(m.guild.id);let u = xpOf(g, mem.id);
   const previous = xpTotal(u.total);
   if (previous === null) return err(m, "stored XP is invalid; use setlevel to repair it");
-  u.total = Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, previous + amt)); save();
+  const updated={...u,total:Math.max(0,Math.min(Number.MAX_SAFE_INTEGER,previous+amt)),rewardRetry:"reconcile"};
+  await commitXp(m.guild.id,g,{...g.xp,[mem.id]:updated},{source:"addxp",actor:m.author.id,reason:a.slice(2).join(" ").slice(0,200)||"addxp"});
+  u=updated;
   const { level, into } = levelOf(u.total);
   const failed = await reconcileManualRewards(mem, g, u, level);
   ok(m, `${mem} is now **level ${level}** with ${into} xp.${failed ? " Some roles could not be updated; I’ll retry on their next XP gain." : ""}`);
 });
 def("setlevel", P.ManageGuild, async (m, a, p) => {
   const mem = await getMember(m, a[0]);
-  const lvl = parseInt(a[1], 10);
+  const lvl = /^\d+$/.test(a[1]) ? Number(a[1]) : NaN;
   if (!mem || isNaN(lvl) || lvl < 0) return usage(m, p, "setlevel <@user> <level>");
   if (lvl > 1000) return err(m, "max level is 1000");
   const g = G(m.guild.id);
-  const u = xpOf(g, mem.id);
-  u.total = cumulative(lvl); save();
+  const u={...xpOf(g,mem.id),total:cumulative(lvl),rewardRetry:"reconcile"};
+  await commitXp(m.guild.id,g,{...g.xp,[mem.id]:u},{source:"setlevel",actor:m.author.id,reason:a.slice(2).join(" ").slice(0,200)||"setlevel"});
   const failed = await reconcileManualRewards(mem, g, u, lvl);
   ok(m, `${mem} is now **level ${lvl}** with 0 xp.${failed ? " Some roles could not be updated; I’ll retry on their next XP gain." : ""}`);
 });
 def("resetxp", P.ManageGuild, async (m, a, p) => {
   const g = G(m.guild.id);
   if ((a[0] || "").toLowerCase() === "all") {
-    for (const id of Object.keys(g.xp)) await applyRewards(m.guild.members.cache.get(id), g, 0, true);
-    g.xp = {}; save(); return ok(m, "reset xp for the whole server");
+    const ids=Object.keys(g.xp);await commitXp(m.guild.id,g,{},{source:"resetxp",actor:m.author.id});
+    for (const id of ids) await applyRewards(m.guild.members.cache.get(id), g, 0, true);
+    return ok(m, "reset xp for the whole server");
   }
   const mem = await getMember(m, a[0]);
   if (!mem) return usage(m, p, "resetxp <@user | all>");
-  delete g.xp[mem.id]; save();
+  const next={...g.xp};delete next[mem.id]; await commitXp(m.guild.id,g,next,{source:"resetxp",actor:m.author.id});
   await applyRewards(mem, g, 0, true);
   ok(m, `reset xp for **${mem.user.username}**`);
 });
@@ -2407,7 +2439,7 @@ async function databaseAttachments(state) {
 function xpReadCsv(state) {
   const csvCell = (value) => {
     let text = String(value ?? "");
-    if (/^[=+@\-\t\r]/.test(text)) text = "'" + text;
+    if (/^\s*[=+@-]|^[\t\r]/.test(text)) text = "'" + text;
     return `"${text.replace(/"/g, '""')}"`;
   };
   const lines = [["guild_id", "user_id", "total_xp", "level", "progress_xp", "next_level_xp", "last_xp_timestamp_ms"].join(",")];
@@ -2463,6 +2495,7 @@ def("db", null, async (m, args, prefix) => {
     } catch { return say(m, "Couldn't read that backup. Attach the complete JSON or gzip export in DM (up to 10 parts and 128 MiB uncompressed)."); }
   }
   try {
+    if(postgres && !attached)state=await queueDb(async()=>({...structuredClone(db),xpLedger:[...(db.xpLedger||[]),...await postgres.exportLedger()]}));
     if (action === "export") {
       const files = await databaseAttachments(state);
       for (let i = 0; i < files.length; i++) {
@@ -2834,13 +2867,13 @@ async function makeOcr(say) {
     errorHandler: (e) => console.error("[OCR]", String(e)),
   });
 }
-async function discordAttachment(url, max = 12 * 1024 * 1024) {
+async function discordAttachment(url, max = 12 * 1024 * 1024, timeout = 10000) {
   const target = new URL(url);
   const hosts = /^(?:cdn\.discordapp\.com|media\.discordapp\.net|images-ext-[12]\.discordapp\.net)$/i;
   if (target.protocol !== "https:" || target.port || target.username || target.password || !hosts.test(target.hostname)) {
     throw new Error("attach the file directly in Discord");
   }
-  const res = await fetch(target, { redirect: "error", signal: AbortSignal.timeout(10_000) });
+  const res = await fetch(target, { redirect: "error", signal: AbortSignal.timeout(timeout) });
   if (!res.ok || !res.body || Number(res.headers.get("content-length")) > max) {
     await res.body?.cancel().catch(() => {});
     throw new Error(res.ok ? "attachment is too large" : `attachment HTTP ${res.status}`);
@@ -3076,14 +3109,6 @@ def("study", P.Administrator, async (m, a, p) => {
   }
 });
 
-// ---- booster
-const isExempt = (member, cfg) => cfg.exemptRoles.some((r) => member.roles.cache.has(r));
-const tpl = (t, member) => String(t).replaceAll("{user}", `<@${member.id}>`).replaceAll("{server}", member.guild.name);
-const perksGuildOf = (c, cfg) => cfg.perksGuildId ? (c?.guilds ?? client.guilds).cache.get(cfg.perksGuildId) : null;
-const roleUsedElsewhere = (sourceId, targetId, role) => Object.entries(db.guilds).some(([id, state]) =>
-  id !== sourceId && (id === targetId && state.booster?.roleId === role ||
-    state.booster?.perksGuildId === targetId && state.booster?.perksRoleId === role));
-
 // Boost logs use a compact member card, as in the server's original boost log.
 async function boostLogImage(member, boosting, detail, perks) {
   const canvas = createCanvas(1920, 520), ctx = canvas.getContext("2d");
@@ -3109,297 +3134,7 @@ async function boostLogImage(member, boosting, detail, perks) {
   return canvas.toBuffer("image/png");
 }
 
-async function applyBoost(member, boosting, { notify = true, left = false } = {}) {
-  const cfg = G(member.guild.id).booster;
-  if (!cfg.enabled) return;
-  const exempt = isExempt(member, cfg);
-  const changeRole = async (target, role, guildId) => {
-    try {
-      if (boosting && !target.roles.cache.has(role)) await target.roles.add(role);
-      else if (!boosting && !exempt && target.roles.cache.has(role)) {
-        if (roleUsedElsewhere(member.guild.id, guildId, role)) return false;
-        await target.roles.remove(role);
-      }
-      return true;
-    } catch (e) { console.error("[boost role]", e.code || e.name); return false; }
-  };
-  const localOk = !cfg.roleId || left || await changeRole(member, cfg.roleId, member.guild.id);
-  const pg = perksGuildOf(member.client, cfg);
-  let detail = boosting ? "boosting" : "stopped boosting";
-  const perksRole = cfg.perksRoleId, perksId = cfg.perksGuildId;
-  if (perksRole) {
-    if (!boosting && exempt) detail += ", perks access kept (exempt)";
-    else if (!pg) detail += ", perks server unavailable";
-    else {
-      try {
-        const pm = await freshBoostMember(pg, member.id);
-        if (cfg !== G(member.guild.id).booster || !cfg.enabled || cfg.perksGuildId !== perksId || cfg.perksRoleId !== perksRole) return;
-        detail += !pm ? ", not in the perks server" : await changeRole(pm, perksRole, perksId)
-          ? (boosting ? ", perks access granted" : ", perks access removed")
-          : ", couldn't update perks access";
-      } catch (e) {
-        if (e.code === 10007) detail += ", not in the perks server";
-        else { detail += ", couldn't check perks membership"; console.error("[boost perks]", e.code || e.name); }
-      }
-    }
-  }
-  if (!localOk) detail += " · couldn't update booster role";
-  if (!notify) return;
-  const text = tpl(boosting ? cfg.boostMsg : cfg.unboostMsg, member).replaceAll(`<@${member.id}>`, () => member.user?.username || `Member ${member.id}`);
-  const log = cfg.logChannel && member.guild.channels.cache.get(cfg.logChannel);
-  if (log) {
-    const defaults = DEFAULTS().booster;
-    const custom = (boosting ? cfg.boostMsg !== defaults.boostMsg : cfg.unboostMsg !== defaults.unboostMsg) ? text : undefined;
-    try {
-      const png = await boostLogImage(member, boosting, detail, pg?.name);
-      await log.send({ content: custom, files: [new AttachmentBuilder(png, { name: "booster.png", description: detail })], allowedMentions: { parse: [] } });
-    } catch {
-      await log.send({ content: `${text} — ${detail}`.slice(0, 2000), allowedMentions: { parse: [] } }).catch((e) => console.error("[boost log]", e.code || e.name));
-    }
-  }
-  if (cfg.dm && !left) await member.send(text).catch(() => {});
-}
-
-const boostUpdates = new Map();
-async function withBoostMember(guildId, memberId, action) {
-  const key = `${guildId}:${memberId}`;
-  const current = (boostUpdates.get(key)?.catch(() => {}) || Promise.resolve()).then(action);
-  boostUpdates.set(key, current);
-  try { await current; }
-  finally { if (boostUpdates.get(key) === current) boostUpdates.delete(key); }
-}
-const queueBoost = (member, boosting, options) => withBoostMember(member.guild.id, member.id,
-  () => applyBoost(member, boosting, options)).catch((e) => console.error("[boost]", e.code || e.name));
-
-const boosterJobs = new Set();
-const BOOSTER_INTERVAL_MS = 15 * 60_000;
-async function reconcileBoosters(guild, cfg, mode) {
-  if (boosterJobs.has(guild.id)) return { busy: true, role: 0, perks: 0, removed: 0, kicked: 0, failures: 0 };
-  boosterJobs.add(guild.id);
-  const r = { role: 0, perks: 0, removed: 0, kicked: 0, failures: 0 };
-  const snapshot = JSON.stringify(cfg);
-  const unchanged = () => G(guild.id).booster === cfg && JSON.stringify(cfg) === snapshot;
-  try {
-    if (guild.available === false) return null;
-    const signal = AbortSignal.timeout(180_000);
-    const main = await listBoostMembers(guild, signal);
-    const pg = perksGuildOf(guild.client, cfg);
-    const sources = [];
-    if (cfg.roleId) sources.push({ target: guild, role: cfg.roleId, members: main, count: "role" });
-    if (cfg.perksRoleId && (pg?.id !== guild.id || cfg.perksRoleId !== cfg.roleId)) {
-      if (!pg || pg.available === false) r.perksUnavailable = true;
-      else {
-        try {
-          sources.push({ target: pg, role: cfg.perksRoleId, members: pg.id === guild.id ? main : await listBoostMembers(pg, signal), count: "perks" });
-        } catch (e) {
-          r.perksUnavailable = true;
-          console.error("[booster perks scan]", e.code || e.message);
-        }
-      }
-    }
-    const wantsKicks = mode === "sweep" || (mode === "auto" && cfg.autoKick);
-    const sharedGuild = () => Object.entries(db.guilds).some(([id, state]) =>
-      id !== guild.id && state.booster?.perksGuildId === pg?.id);
-    if (wantsKicks && !sources.some(({ count }) => count === "perks")) r.kicksUnavailable = true;
-    for (const { target, role, members, count } of sources) {
-      if (!target.roles.cache.get(role)?.editable || target.id === role) { r.rolesUnavailable = true; continue; }
-      const kicks = wantsKicks && count === "perks";
-      const canKick = () => target.id !== guild.id && target.members.me?.permissions.has(P.KickMembers) && !sharedGuild();
-      if (kicks && !canKick()) r.kicksUnavailable = true;
-      for (const [id, row] of members) {
-        if (!unchanged()) return { ...r, changed: true };
-        if (row.user.bot) continue;
-        const primary = main.get(id);
-        const eligible = Boolean(primary?.premium_since);
-        const exempt = primary?.roles.some((id) => cfg.exemptRoles.includes(id));
-        const holds = row.roles.includes(role);
-        const grant = (mode !== "sweep" || kicks) && eligible && !holds;
-        const kick = kicks && canKick() && !eligible && !exempt && id !== target.ownerId && !isBotOwner(id);
-        const revoke = !kicks && mode !== "sync" && !eligible && !exempt && holds;
-        if (!grant && !revoke && !kick) continue;
-        if (revoke && roleUsedElsewhere(guild.id, target.id, role)) { r.sharedRole = true; continue; }
-        await withBoostMember(guild.id, id, async () => {
-          try {
-            const fresh = await freshBoostMember(guild, id);
-            const dest = target.id === guild.id ? fresh : await freshBoostMember(target, id);
-            if (!dest || !unchanged()) return;
-            const boosting = Boolean(fresh?.premiumSince);
-            if ((grant || kick) && boosting && !dest.roles.cache.has(role)) {
-              await dest.roles.add(role);
-              r[count]++;
-            }
-            if (kick && !boosting && !(fresh && isExempt(fresh, cfg)) && !dest.user?.bot &&
-                !dest.permissions?.has(P.Administrator) && id !== target.ownerId && !isBotOwner(id) && canKick()) {
-              if (dest.kickable) { await dest.kick("Booster sweep: no active boost on the main server"); r.kicked++; }
-              else r.kickBlocked = (r.kickBlocked || 0) + 1;
-            }
-            if (revoke && !boosting && !(fresh && isExempt(fresh, cfg)) && dest.roles.cache.has(role) &&
-                !roleUsedElsewhere(guild.id, target.id, role)) { await dest.roles.remove(role); r.removed++; }
-          } catch (e) {
-            r.failures++;
-            if (r.failures === 1) console.error("[booster reconciliation]", e.code || e.name);
-          }
-        });
-      }
-    }
-    return unchanged() ? r : { ...r, changed: true };
-  } catch (e) {
-    console.error("[booster member scan]", e.code || e.message);
-    return null;
-  } finally {
-    boosterJobs.delete(guild.id);
-  }
-}
-
-const syncBoosters = (guild, cfg) => reconcileBoosters(guild, cfg, "sync");
-const sweepBoosters = (guild, cfg) => reconcileBoosters(guild, cfg, "sweep");
-let autoBoostersRunning = false;
-async function runAutoBoosters() {
-  if (autoBoostersRunning) return;
-  autoBoostersRunning = true;
-  try {
-    for (const [gid, state] of Object.entries(db.guilds)) {
-      const cfg = state.booster;
-      if (!cfg?.enabled || cfg.autoSweep === false || !(cfg.roleId || cfg.perksRoleId)) continue;
-      const guild = client.guilds.cache.get(gid);
-      if (!guild || guild.available === false) continue;
-      const r = await reconcileBoosters(guild, G(gid).booster, "auto");
-      const issues = r && boosterIssues(r);
-      if (issues) console.error("[booster autosweep]", gid, issues.trim());
-    }
-  } finally { autoBoostersRunning = false; }
-}
-const boosterIssues = (res) => [
-  res.busy ? "a Booster sync or sweep is already running" : "",
-  res.changed ? "Booster settings changed during the scan; run it again" : "",
-  res.rolesUnavailable ? "one or more configured roles are missing or above the bot" : "",
-  res.sharedRole ? "a role is shared by multiple Booster setups; skipped removal" : "",
-  res.kicksUnavailable ? "kicks require a separate, unshared perks server, an access role and Kick Members permission" : "",
-  res.kickBlocked ? `${res.kickBlocked} members could not be kicked; check role hierarchy` : "",
-  res.perksUnavailable ? "couldn't load members in the perks server" : "",
-  res.failures ? `${res.failures} member updates failed; check role order and permissions` : "",
-].filter(Boolean).map((line) => `\n⚠ ${line}`).join("");
-const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
-
-def("booster", P.Administrator, async (m, a, p) => {
-  const cfg = G(m.guild.id).booster;
-  if ((a[0] || "").toLowerCase() === "status" && a[1]) a = a.slice(1);
-  const sub0 = (a[0] || "status").toLowerCase();
-  const sub = { on: "enable", off: "disable" }[sub0] || sub0;
-  const U = "booster [status|enable|disable|role|dm|boostmsg|unboostmsg|perks|access|log|exempt|sync|sweep|autosweep]";
-  const off = (x) => ["off", "none", "remove", "reset"].includes((x || "").toLowerCase());
-
-  if (sub === "enable") {
-    cfg.enabled = true; save();
-    typing(m);
-    if (!cfg.roleId && !cfg.perksGuildId) return ok(m, `booster automation **enabled**. set a role (${p}booster role) and/or cross-server perks (${p}booster perks <id>), then ${p}booster sync / ${p}booster sweep.`);
-    const r = await syncBoosters(m.guild, cfg);
-    if (!r) return ok(m, `booster automation **enabled**, but i couldn't load the member list — run ${p}booster sync again in a moment`);
-    return ok(m, `booster automation **enabled**${r.role ? ` • gave the role to **${plural(r.role, "booster")}**` : ""}${r.perks ? ` • perks for **${plural(r.perks, "member")}**` : ""}${boosterIssues(r)}`);
-  }
-  if (sub === "autosweep") {
-    const setting = (a[1] || "").toLowerCase();
-    if (!setting) return say(m, cfg.autoKick && cfg.autoSweep
-      ? "Automatic kicks are on. They run every 15 minutes while Booster is enabled."
-      : "Automatic kicks are off. Use booster autosweep on to enable them.");
-    if (!["on", "off"].includes(setting)) return usage(m, p, "booster autosweep <on|off>");
-    if (setting === "on") {
-      const perks = perksGuildOf(m.client, cfg);
-      if (!perks || perks.id === m.guild.id || !perks.roles.cache.get(cfg.perksRoleId)?.editable)
-        return err(m, "configure a separate perks server and an assignable access role first");
-      if (!perks.members.me?.permissions.has(P.KickMembers)) return err(m, "give the bot Kick Members in the perks server first");
-    }
-    cfg.autoSweep = cfg.autoKick = setting === "on"; save();
-    return ok(m, cfg.autoKick ? "automatic perks kicks enabled (every 15 minutes while Booster is enabled)" : "automatic sweep disabled");
-  }
-  if (sub === "disable") { cfg.enabled = false; save(); return ok(m, "booster perks **disabled**"); }
-  if (sub === "role") {
-    if (off(a[1])) { cfg.roleId = null; cfg.enabled = cfg.enabled && !!cfg.perksGuildId; save(); return ok(m, cfg.enabled ? "booster role removed (cross-server perks still active)" : "booster role removed, automation **disabled**"); }
-    const role = getRole(m, a.slice(1).join(" "));
-    if (!role) return usage(m, p, "booster role <@role>");
-    if (!role.editable || role.id === m.guild.id) return err(m, "i can't manage that role. Check the role order and Manage Roles permission.");
-    cfg.roleId = role.id; save();
-    if (cfg.enabled) typing(m);
-    const r = cfg.enabled ? await syncBoosters(m.guild, cfg) : {};
-    if (!r) return ok(m, `booster role set to **${role.name}**; couldn't load members. Retry with ${p}booster sync.`);
-    return ok(m, `booster role set to **${role.name}**${r.role ? ` • gave it to **${plural(r.role, "booster")}**` : ""}${boosterIssues(r)}`);
-  }
-  if (sub === "dm") {
-    const v = (a[1] || "").toLowerCase();
-    cfg.dm = v === "on" ? true : v === "off" ? false : !cfg.dm; save();
-    return ok(m, `boost DMs **${cfg.dm ? "on" : "off"}**`);
-  }
-  if (sub === "boostmsg" || sub === "unboostmsg") {
-    const key = sub === "boostmsg" ? "boostMsg" : "unboostMsg";
-    if (!a[1]) return info(m, `current: ${cfg[key]}\nvariables: {user} {server}`);
-    cfg[key] = off(a[1]) && a.length === 2 ? DEFAULTS().booster[key] : a.slice(1).join(" ").slice(0, 500);
-    save(); return ok(m, `${sub === "boostmsg" ? "boost" : "unboost"} message set: ${cfg[key]}`);
-  }
-  if (sub === "perks") {
-    if (off(a[1])) { cfg.perksGuildId = null; cfg.perksRoleId = null; cfg.autoKick = false; save(); return ok(m, "perks server removed"); }
-    const pg = m.client.guilds.cache.get(idOf(a[1]));
-    if (!pg) return err(m, "i'm not in that server — invite me there first, then use its id");
-    if (pg.id === m.guild.id) return err(m, "choose a separate perks server");
-    if (cfg.perksGuildId !== pg.id) { cfg.perksGuildId = pg.id; cfg.perksRoleId = null; cfg.autoKick = false; save(); }
-    return ok(m, `perks server set to **${pg.name}** — now pick the role with ${p}booster access <role>`);
-  }
-  if (sub === "access") {
-    const pg = perksGuildOf(m.client, cfg);
-    if (!pg) return err(m, `set the perks server first: ${p}booster perks <server id>`);
-    if (off(a[1])) { cfg.perksRoleId = null; save(); return ok(m, "perks access role removed"); }
-    const q = a.slice(1).join(" ").replace(/^@/, "").trim().toLowerCase();
-    const role = pg.roles.cache.get(idOf(a[1])) || pg.roles.cache.find((r) => r.name.toLowerCase() === q);
-    if (!role) return err(m, `couldn't find that role in **${pg.name}** (use its id or exact name)`);
-    if (!role.editable || role.id === pg.id) return err(m, "i can't manage that role in the perks server.");
-    cfg.perksRoleId = role.id; save();
-    const result = cfg.enabled ? await syncBoosters(m.guild, cfg) : null;
-    const status = !cfg.enabled ? "" : result ? ` · ${plural(result.perks, "access role")} granted${boosterIssues(result)}`
-      : ` — member sync failed; retry with ${p}booster sync`;
-    return ok(m, `perks access role set to **${role.name}** in **${pg.name}**${status}`);
-  }
-  if (sub === "log") {
-    if (off(a[1])) { cfg.logChannel = null; save(); return ok(m, "booster log removed"); }
-    const ch = getChannel(m, a[1]);
-    if (!ch) return usage(m, p, "booster log <#channel|off>");
-    const bad = checkChannel(m, ch);
-    if (bad) return err(m, bad);
-    cfg.logChannel = ch.id; save(); return ok(m, `boosts will be logged in ${ch}`);
-  }
-  if (sub === "exempt") {
-    const act = (a[1] || "").toLowerCase();
-    const role = getRole(m, a.slice(2).join(" "));
-    if (!["add", "remove"].includes(act) || !role) return usage(m, p, "booster exempt <add|remove> <@role>");
-    cfg.exemptRoles = act === "add" ? [...new Set([...cfg.exemptRoles, role.id])] : cfg.exemptRoles.filter((x) => x !== role.id);
-    save(); return ok(m, `**${role.name}** ${act === "add" ? "is now exempt from" : "is no longer exempt from"} perk removal`);
-  }
-  if (sub === "sync") {
-    if (!cfg.roleId && !cfg.perksRoleId) return err(m, `nothing to sync — set a role (${p}booster role) or perks (${p}booster perks <id>) first`);
-    typing(m);
-    const r = await syncBoosters(m.guild, cfg);
-    if (!r) return err(m, "couldn't load the member list (the server is big or discord is slow) — try again in a moment");
-    return ok(m, `synced • role given to **${plural(r.role, "booster")}**${cfg.perksRoleId ? ` • perks given to **${plural(r.perks, "member")}**` : ""}${boosterIssues(r)}`);
-  }
-  if (sub === "sweep") {
-    typing(m);
-    const r = await sweepBoosters(m.guild, cfg);
-    if (!r) return err(m, "couldn't load the member list (the server is big or discord is slow) — try again in a moment");
-    return ok(m, `kicked **${plural(r.kicked, "member")}** from the perks server • restored **${plural(r.perks, "access role")}** • removed **${plural(r.removed, "obsolete role")}**${boosterIssues(r)}`);
-  }
-  if (sub !== "status") return usage(m, p, U);
-
-  const pg = perksGuildOf(m.client, cfg);
-  const configured = !!(cfg.roleId || cfg.perksGuildId || cfg.logChannel);
-  return sendCard(m, { eyebrow: "Booster settings", ...stateOf(cfg.enabled, configured),
-    footL: p + "booster", footR: `${m.guild.premiumSubscriptionCount ?? 0} boosting`, fields: [
-    ["Automatic sweep", cfg.autoSweep ? (cfg.autoKick ? "kicks every 15 minutes" : "roles only · kicks off") : "off"],
-    ["Booster role (here)", cfg.roleId ? roleLabel(m, cfg.roleId) : "not set"],
-    ["Boost DM", cfg.dm ? "on" : "off"],
-    ["Perks server", cfg.perksGuildId ? pg?.name ?? "unknown server" : "not set"],
-    ["Perks access role", cfg.perksRoleId ? "@" + (pg?.roles.cache.get(cfg.perksRoleId)?.name ?? "unknown role") : "not set"],
-    ["Booster log", cfg.logChannel ? chLabel(m, cfg.logChannel) : "not set"],
-    ["Exempt roles (main server)", cfg.exemptRoles.length ? cfg.exemptRoles.map((r) => roleLabel(m, r)).join(", ") : "none"],
-  ] });
-});
+const {approvedAccess,isExempt,withBoostMember,queueBoost,boosterJobs,boostUpdates,BOOSTER_INTERVAL_MS,runAutoBoosters}=require("./booster")({G, client, getDb:()=>db, isDraining:()=>draining, isBotOwner, DEFAULTS, save, durable, boostLogImage, def, typing, ok, say, err, usage, info, getRole, idOf, getChannel, checkChannel, sendCard, stateOf, roleLabel, chLabel});
 
 // ---- bot profile (per server)
 async function setBotProfile(m, field, value) {
@@ -3486,10 +3221,75 @@ def("synccategory", P.ManageChannels, async (m) => {
 // ---------------------------------------------------------------------
 //  Events
 // ---------------------------------------------------------------------
+const levelSlash=require("./level-slash");
+const rosterReady=new Set(), rosterVersion=new Map(), rosterRuns=new Set();
+async function refreshRoster(guild){
+  if(draining || !postgres || rosterRuns.has(guild.id))return;
+  rosterRuns.add(guild.id);const version=rosterVersion.get(guild.id)||0;
+  try{
+    const roster=await listBoostMembers(guild,AbortSignal.timeout(180000));
+    await withXpGuild(guild.id,async()=>{
+      if(version!==(rosterVersion.get(guild.id)||0))return;
+      const g=G(guild.id), now=Date.now(),purge=[];
+      for(const [id,xp] of Object.entries(g.xp)){
+        if(roster.has(id)){if(xp.leftAt){delete xp.leftAt;save();}}
+        else if(!xp.leftAt){xp.leftAt=now;save();}
+        else if(g.purgeDays>0 && now-xp.leftAt>=g.purgeDays*86400000){purge.push(id);}
+      }
+      if(purge.length){const next={...g.xp};for(const id of purge)delete next[id];await commitXp(guild.id,g,next,{source:"purge",reason:"former member retention"});}
+      await durable();rosterReady.add(guild.id);
+    });
+  }catch(e){rosterReady.delete(guild.id);console.error("[roster]",e.code||e.name);}
+  finally{rosterRuns.delete(guild.id);}
+}
+function membership(mem,present){
+  rosterVersion.set(mem.guild.id,(rosterVersion.get(mem.guild.id)||0)+1);
+  return withXpGuild(mem.guild.id,async()=>{
+    const xp=G(mem.guild.id).xp[mem.id];if(!xp)return;
+    if(present)delete xp.leftAt;else xp.leftAt=Date.now();save();await durable();
+  });
+}
+const rewardRuns=new Map();
+async function reconcileRewardMember(guild,id,member,rejoin=false) {
+  return withXpGuild(guild.id,async()=>{
+    const g=G(guild.id), xp=g.xp[id];
+    if(!xp || (!rejoin && (xp.leftAt || xp.retryAt>Date.now())) || !Object.keys(g.levelRewards).length) return;
+    const total=xpTotal(xp.total); if(total===null)return;
+    try {
+      member ??= guild.members.cache.get(id) || await freshBoostMember(guild,id);
+      if(!member || member.user?.bot)return;
+      const {failed}=await applyRewards(member,g,levelOf(total).level,true,rejoin||xp.rewardRetry==="reconcile"?0:xp.syncedRewardLevel||0);
+      if(failed)throw new Error("reward unavailable");
+      if(xp.rewardRetry||xp.retryAt){delete xp.rewardRetry;delete xp.retryAt;delete xp.retryCount;save();}
+    } catch(e){
+      xp.rewardRetry=xp.rewardRetry||true;xp.retryAt=nextRetry(xp.retryCount||0,Date.now());xp.retryCount=(xp.retryCount||0)+1;save();
+      if(xp.retryCount===1 && g.modlog) await guild.channels.cache.get(g.modlog)?.send({content:"Level reward pending for "+id+". Check role hierarchy and Manage Roles.",allowedMentions:{parse:[]}}).catch(()=>{});
+    }
+  });
+}
+function reconcileRewards(guild){
+  if(draining)return Promise.resolve();
+  if(rewardRuns.has(guild.id))return rewardRuns.get(guild.id);
+  const g=G(guild.id);if(!Object.keys(g.levelRewards).length)return Promise.resolve();
+  const job=(async()=>{
+    const ids=Object.keys(g.xp);
+    for(let i=0;i<ids.length && !draining;i++){
+      await reconcileRewardMember(guild,ids[i]);
+      if(i%25===24)await new Promise(r=>setTimeout(r,250));
+    }
+  })().finally(()=>rewardRuns.delete(guild.id));
+  rewardRuns.set(guild.id,job);return job;
+}
+const rewardTick=()=>Promise.allSettled([...client.guilds.cache.values()].filter(g=>g.available!==false).map(reconcileRewards));
+client.on("roleUpdate",(_,role)=>{if(role.guild)reconcileRewards(role.guild).catch(()=>{});});
+client.on("roleDelete",role=>{if(role.guild)reconcileRewards(role.guild).catch(()=>{});});
 client.once(Events.ClientReady, () => {
+  levelSlash.register(client.application.commands).catch(e=>console.error("[slash registration]",e.code||e.name));
   console.log(`logged in as ${client.user.tag}`);
   const tick = () => runAutoBoosters().catch((e) => console.error("[booster autosweep]", e.code || e.name));
-  tick();
+  const rosterTick=async()=>{for(const g of client.guilds.cache.values())await refreshRoster(g);};
+  rosterTick();setInterval(rosterTick,600000).unref();
+  tick(); rewardTick(); setInterval(rewardTick,300000).unref();
   setInterval(tick, BOOSTER_INTERVAL_MS).unref();
 });
 
@@ -3564,6 +3364,7 @@ async function enforceSafety(m, cfg, mode) {
   } finally { if (m.id) safetyRemovals.delete(m.id); }
 }
 
+const awardChat=require("./chat-xp")({withXpGuild,xpWait,xpTotal,levelOf,assess,policy,getPostgres:()=>postgres,queueDb,xpCooldown,save,getDb:()=>db,fileEntry,flushFile,applyRewards,levelAnnouncement});
 client.on("messageCreate", async (m) => {
   if (m.author.bot) return;
   if (!m.guild) {
@@ -3635,44 +3436,13 @@ client.on("messageCreate", async (m) => {
     if (!c) return;
     if (HIDDEN_CMDS.has(c.name) && !isBotOwner(m.author.id)) return;   // hidden commands: act as if they don't exist
     if (c.perm && !hasMemberPermission(m, c.perm)) return err(m, "missing permissions");
-    try { await c.fn(m, args, g.prefix); } catch (e) { console.error(`[${name}]`, e); await err(m, "something went wrong running that command."); }
+    try { await c.fn(m, args, g.prefix); } catch (e) { console.error(`[${name}]`, e.code||e.name); await err(m, "something went wrong running that command."); }
     return;
   }
 
   // Only ordinary user messages may earn XP (after Safety and command dispatch).
   if (g.leveling && !m.system && !m.webhookId && (m.content.trim() || m.attachments?.size || m.stickers?.size)) {
-    const u = xpOf(g, m.author.id);
-    const now = Date.now();
-    if (xpWait(g, u, now)) return;
-    const previous = xpTotal(u.total);
-    if (previous === null) return; // preserve unreadable stored progress for manual recovery
-    u.last = now;
-    const before = levelOf(previous).level;
-    const total = Math.min(Number.MAX_SAFE_INTEGER, previous + 15 + Math.floor(Math.random() * 11));
-    u.total = total;
-    const { level: after } = levelOf(total);
-    save();
-    const leveledUp = after > before;
-    if (leveledUp || u.rewardRetry) {
-      const alreadyEarned = Math.min(u.syncedRewardLevel ?? 0, before);
-      const reconcile = u.rewardRetry === "reconcile";
-      const { added, failed } = await applyRewards(m.member, g, after, reconcile, reconcile ? 0 : alreadyEarned);
-      if (g.xp[m.author.id] === u) {
-        if (failed) u.rewardRetry = reconcile ? "reconcile" : true; else delete u.rewardRetry;
-        save();
-      }
-      if (!leveledUp && !added.length) return;
-      const text = leveledUp ? levelAnnouncement(g, m, after, total) : `<@${m.author.id}>`;
-      const configured = g.levelChannel && m.guild.channels.cache.get(g.levelChannel);
-      const ch = configured?.isSendable?.() ? configured : m.channel;
-      const earned = added.length ? ` you earned ${added.map((id) => `<@&${id}>`).join(", ")}.` : "";
-      const payload = { content: (text + earned).slice(0, 2000), allowedMentions: { parse: [] } };
-      try { await ch.send(payload); }
-      catch (e) {
-        console.error("[level announcement]", e.code || e.name);
-        if (ch !== m.channel) await m.channel.send(payload).catch(() => {});
-      }
-    }
+    return awardChat(m,g);
   }
 });
 
@@ -3690,21 +3460,25 @@ client.on("guildMemberAvailable", async (member) => {
   if (member.premiumSince) await queueBoost(member, true, { notify: false });
 });
 client.on("guildMemberRemove", async (member) => {
+  await membership(member,false);
   if (member.premiumSince) await queueBoost(member, false, { left: true });
 });
 client.on("guildMemberAdd", async (mem) => {
+  if(mem.premiumSince) await queueBoost(mem,true,{notify:false});
+  await membership(mem,true);
+  await reconcileRewardMember(mem.guild,mem.id,mem,true);
   const cfg = pjCfg(mem.guild.id);
   if (cfg.enabled && cfg.channelIds.length) runPingOnJoin(mem, cfg).catch((e) => console.error("[pingonjoin]", e.message));
   // joined a perks server: give the access role if they boost the main server
   try {
     for (const [gid, gd] of Object.entries(db.guilds)) {
       const b = gd.booster;
-      if (!b?.enabled || b.perksGuildId !== mem.guild.id || !b.perksRoleId) continue;
+      if (!b?.enabled || b.perksGuildId !== mem.guild.id || !approvedAccess(gid,mem.guild,b)) continue;
       const main = client.guilds.cache.get(gid);
       if (!main) continue;
       await withBoostMember(gid, mem.id, async () => {
         const hm = await freshBoostMember(main, mem.id);
-        if (G(gid).booster === b && b.enabled && b.perksGuildId === mem.guild.id && b.perksRoleId &&
+        if (G(gid).booster === b && b.enabled && b.perksGuildId === mem.guild.id && approvedAccess(gid,mem.guild,b) &&
             (hm?.premiumSince || (hm && isExempt(hm, b))) && !mem.roles.cache.has(b.perksRoleId)) {
           await mem.roles.add(b.perksRoleId);
         }
@@ -3742,6 +3516,7 @@ client.on("messageReactionRemove", (r, u) => {
 const pendingSafety = new Set(), settledSafety = new Set();
 client.on("interactionCreate", async (i) => {
   try {
+    if(await levelSlash.dispatch(i,cmds,isBotOwner,db.guilds[i.guildId]?.prefix||","))return;
     // an old menu (e.g. the bot restarted meanwhile) is switched off; a used one stays alive 5 more minutes
     if ((i.isButton() || i.isStringSelectMenu()) && /^(help|lb|ms):/.test(i.customId) && i.customId !== "help:noop") {
       const last = i.message.editedTimestamp || i.message.createdTimestamp;
@@ -3886,21 +3661,34 @@ client.on("guildAuditLogEntryCreate", async (entry, guild) => {
 });
 
 if (require.main === module) {
-  process.on("unhandledRejection", (e) => console.error("[unhandledRejection]", e?.message || e));
-  process.on("uncaughtException", (e) => console.error("[uncaughtException]", e?.message || e));
+  process.on("unhandledRejection", (e) => console.error("[unhandledRejection]", e?.code || e?.name));
+  process.on("uncaughtException", (e) => {console.error("[uncaughtException]",e?.code||e?.name);process.exit(1);});
   async function start() {
     if (process.env.DATABASE_URL) {
-      postgres = await openPostgres(process.env.DATABASE_URL, readFileDb);
+      postgres = await openPostgres(process.env.DATABASE_URL, readFileDb,{onLost:()=>{client.destroy();process.exit(1)}});
       db = normalizeDb(postgres.data);
       console.log("[db] PostgreSQL storage active");
     }
     const timer = setInterval(flush, 5000);
     let stopping = false;
+    const inflight = new Set();
+    for(const event of ["messageCreate","guildMemberAdd","guildMemberRemove","guildMemberUpdate","guildMemberAvailable","interactionCreate"]){
+      for(const handler of client.listeners(event)){
+        client.off(event,handler);
+        client.on(event,(...args)=>{
+          if(stopping)return;
+          const job=Promise.resolve().then(()=>handler(...args));
+          inflight.add(job);job.catch(e=>console.error("[event]",event,e.code||e.name)).finally(()=>inflight.delete(job));
+        });
+      }
+    }
     for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, async () => {
       if (stopping) return;
-      stopping = true;
+      stopping = draining = true;
       clearInterval(timer);
-      client.destroy();
+      await Promise.allSettled([...inflight,...xpJobs.values(),...boostUpdates.values()]);
+      while(boosterJobs.size||rosterRuns.size||rewardRuns.size) await new Promise(r=>setTimeout(r,50));
+      await client.destroy();
       await dbTail;
       await flush();
       const saved = await flush();
@@ -3913,4 +3701,4 @@ if (require.main === module) {
   start().catch((e) => { console.error("[startup]", e.code || e.name); process.exit(1); });
 }
 
-module.exports = { client, cmds, G, runAutoBoosters, PAGES, helpMessage, minorCheck, cumulative, levelOf, makeOcr, ocrUrl, runPingOnJoin };
+module.exports = { client, cmds, G, reconcileRewards, runAutoBoosters, PAGES, helpMessage, minorCheck, cumulative, levelOf, makeOcr, ocrUrl, runPingOnJoin };

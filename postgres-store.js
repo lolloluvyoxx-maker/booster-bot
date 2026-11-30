@@ -1,40 +1,385 @@
-const { Pool } = require("pg");
+const { Client } = require("pg");
 
-async function openPostgres(connectionString, seed) {
-  const pool = new Pool({ connectionString, max: 2, connectionTimeoutMillis: 5_000, query_timeout: 8_000, statement_timeout: 6_000 });
-  pool.on("error", (error) => console.error("[postgres]", error.code || error.name));
-  let revision;
-  async function read() {
-    const { rows: [row] } = await pool.query("SELECT data, revision FROM xx_bot_state WHERE id = 1");
-    if (!row) throw new Error("Missing bot state");
-    revision = row.revision;
-    return row.data;
+const safe = (v, label) => {
+  const n = typeof v === "string" && /^\d+$/.test(v) ? Number(v) : v;
+  if (!Number.isSafeInteger(n) || n < 0)
+    throw new Error("Invalid stored " + label);
+  return n;
+};
+const keyOf = (g, u) => g + ":" + u;
+function split(data) {
+  const guilds = {},
+    xp = new Map(),
+    boosters = new Map(),
+    boostMembers = new Map(),
+    audits = new Map();
+  for (const [g, record] of Object.entries(data.guilds || {})) {
+    const { xp: rows, booster, boosterState, ...rest } = record;
+    guilds[g] = rest;
+    if (booster || boosterState) {
+      const {
+        pending = {},
+        notifications = {},
+        audit = [],
+        ...rest
+      } = boosterState || {};
+      boosters.set(
+        g,
+        JSON.stringify({
+          booster,
+          ...(boosterState ? { boosterState: rest } : {}),
+        }),
+      );
+      for (const u of new Set([
+        ...Object.keys(pending),
+        ...Object.keys(notifications),
+      ]))
+        boostMembers.set(
+          keyOf(g, u),
+          JSON.stringify({ since: pending[u], notification: notifications[u] }),
+        );
+      for (const [i, item] of audit.entries())
+        audits.set(keyOf(g, i), JSON.stringify(item));
+    }
+    for (const [u, row] of Object.entries(rows || {})) {
+      if (!/^\d{1,20}$/.test(g) || !/^\d{1,20}$/.test(u))
+        throw new Error("Invalid XP record ID");
+      xp.set(
+        keyOf(g, u),
+        JSON.stringify({
+          ...row,
+          total: safe(row.total, "XP"),
+          last: safe(row.last ?? 0, "last award"),
+        }),
+      );
+    }
+  }
+  return { base: { ...data, guilds }, xp, boosters, boostMembers, audits };
+}
+const schema = `
+CREATE TABLE IF NOT EXISTS xx_bot_state(id integer PRIMARY KEY CHECK(id=1),data json NOT NULL,revision bigint NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS xx_pre_rows_backup(id integer PRIMARY KEY,data json NOT NULL,created_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS member_xp(guild_id text NOT NULL,user_id text NOT NULL,total bigint NOT NULL CHECK(total BETWEEN 0 AND 9007199254740991),
+ last_award_at bigint NOT NULL DEFAULT 0,synced_reward_level integer NOT NULL DEFAULT 0,reward_retry json,extra json NOT NULL DEFAULT '{}',
+ updated_at timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(guild_id,user_id));
+ALTER TABLE member_xp ADD COLUMN IF NOT EXISTS present boolean NOT NULL DEFAULT true;
+CREATE INDEX IF NOT EXISTS xp_rank_order ON member_xp(guild_id,total DESC,user_id);
+CREATE TABLE IF NOT EXISTS booster_member(guild_id text NOT NULL,user_id text NOT NULL,data json NOT NULL,PRIMARY KEY(guild_id,user_id));
+CREATE TABLE IF NOT EXISTS booster_kick_audit(guild_id text NOT NULL,ordinal int NOT NULL,data json NOT NULL,PRIMARY KEY(guild_id,ordinal));
+CREATE TABLE IF NOT EXISTS booster_state(guild_id text PRIMARY KEY,data json NOT NULL);
+`;
+async function openPostgres(connectionString, seed, { onLost } = {}) {
+  const c = new Client({
+    connectionString,
+    connectionTimeoutMillis: 5000,
+    statement_timeout: 30000,
+  });
+  let closing = false,
+    lost = false,
+    tail = Promise.resolve();
+  c.on("error", () => {
+    if (!closing && !lost) {
+      lost = true;
+      onLost?.();
+    }
+  });
+  c.on("end", () => {
+    if (!closing && !lost) {
+      lost = true;
+      onLost?.();
+    }
+  });
+  const run = (fn) => {
+    const job = tail.then(fn);
+    tail = job.catch(() => {});
+    return job;
+  };
+  const tx = async (fn) => {
+    await c.query("BEGIN");
+    try {
+      const v = await fn();
+      await c.query("COMMIT");
+      return v;
+    } catch (e) {
+      await c.query("ROLLBACK").catch(() => {});
+      throw e;
+    }
+  };
+  const label = ({
+    source = "storage",
+    actor = "",
+    reason = source,
+    undo = "",
+  } = {}) =>
+    c.query(
+      "SELECT set_config('xx.source',$1,true),set_config('xx.actor',$2,true),set_config('xx.reason',$3,true),set_config('xx.undo',$4,true)",
+      [source, actor, reason, undo],
+    );
+  let previous = {
+    xp: new Map(),
+    boosters: new Map(),
+    boostMembers: new Map(),
+    audits: new Map(),
+  };
+  async function persist(parts) {
+    const changed = [];
+    for (const [key, val] of parts.xp) {
+      if (previous.xp.get(key) === val) continue;
+      const [g, u] = key.split(":"),
+        {
+          total,
+          last,
+          syncedRewardLevel = 0,
+          rewardRetry,
+          ...extra
+        } = JSON.parse(val);
+      changed.push({
+        g,
+        u,
+        total,
+        last,
+        floor: safe(syncedRewardLevel, "reward level"),
+        retry: rewardRetry,
+        present: !extra.leftAt,
+        extra,
+      });
+    }
+    if (changed.length)
+      await c.query(
+        `INSERT INTO member_xp(guild_id,user_id,total,last_award_at,synced_reward_level,reward_retry,present,extra)
+      SELECT g,u,total,last,floor,retry,present,extra FROM json_to_recordset($1::json) AS t(g text,u text,total bigint,last bigint,floor int,retry json,present boolean,extra json)
+      ON CONFLICT(guild_id,user_id) DO UPDATE SET total=excluded.total,last_award_at=excluded.last_award_at,
+      synced_reward_level=excluded.synced_reward_level,reward_retry=excluded.reward_retry,present=excluded.present,extra=excluded.extra,updated_at=now()`,
+        [JSON.stringify(changed)],
+      );
+    const removed = [...previous.xp.keys()]
+      .filter((k) => !parts.xp.has(k))
+      .map((k) => k.split(":"));
+    if (removed.length)
+      await c.query(
+        "DELETE FROM member_xp WHERE (guild_id,user_id) IN (SELECT r->>0,r->>1 FROM json_array_elements($1) r)",
+        [JSON.stringify(removed)],
+      );
+    for (const [table, field, prop] of [
+      ["booster_member", "user_id", "boostMembers"],
+      ["booster_kick_audit", "ordinal", "audits"],
+    ]) {
+      const changes = [];
+      for (const [key, value] of parts[prop])
+        if (previous[prop].get(key) !== value) {
+          const [g, u] = key.split(":");
+          changes.push({ g, u, data: JSON.parse(value) });
+        }
+      if (changes.length)
+        await c.query(
+          `INSERT INTO ${table}(guild_id,${field},data)
+        SELECT g,u,data FROM json_to_recordset($1::json) AS t(g text,u ${prop === "audits" ? "int" : "text"},data json)
+        ON CONFLICT(guild_id,${field}) DO UPDATE SET data=excluded.data`,
+          [JSON.stringify(changes)],
+        );
+    }
+    const expired = [...previous.boostMembers.keys()]
+      .filter((k) => !parts.boostMembers.has(k))
+      .map((k) => k.split(":"));
+    if (expired.length)
+      await c.query(
+        "DELETE FROM booster_member WHERE (guild_id,user_id) IN (SELECT r->>0,r->>1 FROM json_array_elements($1) r)",
+        [JSON.stringify(expired)],
+      );
+    for (const [g, v] of parts.boosters)
+      if (previous.boosters.get(g) !== v)
+        await c.query(
+          "INSERT INTO booster_state VALUES($1,$2) ON CONFLICT(guild_id) DO UPDATE SET data=excluded.data",
+          [g, v],
+        );
+    for (const g of previous.boosters.keys())
+      if (!parts.boosters.has(g))
+        await c.query("DELETE FROM booster_state WHERE guild_id=$1", [g]);
+    await c.query(
+      "UPDATE xx_bot_state SET data=$1,revision=revision+1 WHERE id=1",
+      [JSON.stringify(parts.base)],
+    );
   }
   try {
-    await pool.query(`CREATE TABLE IF NOT EXISTS xx_bot_state (
-      id integer PRIMARY KEY CHECK (id = 1), data json NOT NULL, revision bigint NOT NULL DEFAULT 0
-    )`);
-    const existing = await pool.query("SELECT 1 FROM xx_bot_state WHERE id = 1");
-    if (!existing.rowCount) {
-      await pool.query("INSERT INTO xx_bot_state (id, data) VALUES (1, $1) ON CONFLICT DO NOTHING", [JSON.stringify(seed())]);
-    }
-    const data = await read();
+    await c.connect();
+    if (
+      !(
+        await c.query("SELECT pg_try_advisory_lock(761029476210::bigint) AS ok")
+      ).rows[0].ok
+    )
+      throw Object.assign(
+        new Error("Another bot instance holds the database lease"),
+        { code: "INSTANCE_ACTIVE" },
+      );
+    const data = await tx(async () => {
+      await c.query(schema);
+      await c.query(
+        require("node:fs").readFileSync(
+          require("node:path").join(__dirname, "sql/ledger.sql"),
+          "utf8",
+        ),
+      );
+      await label({ source: "migration" });
+      let row = (await c.query("SELECT data FROM xx_bot_state WHERE id=1"))
+        .rows[0];
+      if (!row) {
+        row = { data: seed() };
+        await c.query("INSERT INTO xx_bot_state(id,data) VALUES(1,$1)", [
+          JSON.stringify(row.data),
+        ]);
+      }
+      const backup = await c.query(
+        "INSERT INTO xx_pre_rows_backup(id,data) SELECT id,data FROM xx_bot_state WHERE id=1 ON CONFLICT DO NOTHING",
+      );
+      if (backup.rowCount) {
+        const parts = split(row.data);
+        await persist(parts);
+        row.data = parts.base;
+      }
+      for (const r of (await c.query("SELECT * FROM member_xp")).rows) {
+        const g = (row.data.guilds[r.guild_id] ??= {});
+        (g.xp ??= {})[r.user_id] = {
+          ...r.extra,
+          total: safe(r.total, "XP"),
+          last: safe(r.last_award_at, "award timestamp"),
+          ...(r.synced_reward_level
+            ? { syncedRewardLevel: r.synced_reward_level }
+            : {}),
+          ...(r.reward_retry ? { rewardRetry: r.reward_retry } : {}),
+        };
+      }
+      for (const r of (await c.query("SELECT * FROM booster_state")).rows)
+        Object.assign(row.data.guilds[r.guild_id], r.data);
+      for (const r of (await c.query("SELECT * FROM booster_member")).rows) {
+        const st = (row.data.guilds[r.guild_id].boosterState ??= {});
+        if (r.data.since != null) (st.pending ??= {})[r.user_id] = r.data.since;
+        if (r.data.notification != null)
+          (st.notifications ??= {})[r.user_id] = r.data.notification;
+      }
+      for (const r of (
+        await c.query(
+          "SELECT * FROM booster_kick_audit ORDER BY guild_id,ordinal",
+        )
+      ).rows) {
+        const st = (row.data.guilds[r.guild_id].boosterState ??= {});
+        (st.audit ??= []).push(r.data);
+      }
+      return row.data;
+    });
+    previous = split(data);
     return {
       data,
-      async write(state) {
-        const { rows: [row] } = await pool.query(
-          "UPDATE xx_bot_state SET data = $1, revision = revision + 1 WHERE id = 1 AND revision = $2 RETURNING revision",
-          [JSON.stringify(state), revision],
-        );
-        if (!row) throw Object.assign(new Error("Bot state changed in another process"), { code: "STATE_CONFLICT" });
-        revision = row.revision;
+      write: (state, meta) =>
+        run(async () => {
+          const parts = split(state);
+          await tx(async () => {
+            await label(meta);
+            await persist(parts);
+          });
+          previous = parts;
+        }),
+      history: (g, u) =>
+        run(
+          async () =>
+            (
+              await c.query(
+                "SELECT * FROM xp_ledger WHERE guild_id=$1 AND user_id=$2 ORDER BY id DESC LIMIT 10",
+                [g, u],
+              )
+            ).rows,
+        ),
+      lastManual: (g, u) =>
+        run(
+          async () =>
+            (
+              await c.query(
+                `SELECT l.* FROM xp_ledger l WHERE l.guild_id=$1 AND l.user_id=$2 AND l.source IN ('setlevel','addxp','resetxp')
+        AND NOT EXISTS(SELECT 1 FROM xp_ledger x WHERE x.undo_of=l.id) ORDER BY l.id DESC LIMIT 1`,
+                [g, u],
+              )
+            ).rows[0],
+        ),
+      exportLedger: () =>
+        run(
+          async () =>
+            (await c.query("SELECT * FROM xp_ledger ORDER BY id")).rows,
+        ),
+      rank: (g, u) =>
+        run(async () =>
+          Number(
+            (
+              await c.query(
+                `SELECT pos FROM (SELECT user_id,row_number() OVER (ORDER BY total DESC,user_id) pos
+        FROM member_xp WHERE guild_id=$1 AND present AND total>0) ranked WHERE user_id=$2`,
+                [g, u],
+              )
+            ).rows[0]?.pos || 0,
+          ),
+        ),
+      page: (g, offset) =>
+        run(async () => {
+          const total = Number(
+            (
+              await c.query(
+                "SELECT count(*) n FROM member_xp WHERE guild_id=$1 AND present AND total>0",
+                [g],
+              )
+            ).rows[0].n,
+          );
+          const start = Math.min(
+            Math.max(0, offset),
+            Math.max(0, Math.floor((total - 1) / 10) * 10),
+          );
+          const { rows } = await c.query(
+            "SELECT user_id,total FROM member_xp WHERE guild_id=$1 AND present AND total>0 ORDER BY total DESC,user_id LIMIT 10 OFFSET $2",
+            [g, start],
+          );
+          return {
+            total,
+            rows: rows.map((r) => [r.user_id, { total: Number(r.total) }]),
+          };
+        }),
+      award: (g, u, amount, cooldown) =>
+        run(async () => {
+          safe(amount, "award");
+          safe(cooldown, "cooldown");
+          const {
+            rows: [r],
+          } = await tx(async () => {
+            await label({
+              source: "chat",
+              actor: u,
+              reason: "eligible message",
+            });
+            return c.query(
+              `INSERT INTO member_xp(guild_id,user_id,total,last_award_at)
+          VALUES($1,$2,$3,floor(extract(epoch from clock_timestamp())*1000)::bigint)
+          ON CONFLICT(guild_id,user_id) DO UPDATE SET total=least(9007199254740991,member_xp.total+excluded.total),
+          last_award_at=excluded.last_award_at,updated_at=now() WHERE excluded.last_award_at-member_xp.last_award_at >= $4
+          RETURNING total,last_award_at`,
+              [g, u, amount, cooldown],
+            );
+          });
+          if (!r) return null;
+          const key = keyOf(g, u),
+            xp = {
+              ...JSON.parse(previous.xp.get(key) || "{}"),
+              total: safe(r.total, "XP"),
+              last: safe(r.last_award_at, "timestamp"),
+            };
+          previous.xp.set(key, JSON.stringify(xp));
+          return xp;
+        }),
+      close: async () => {
+        closing = true;
+        await tail;
+        await c.end();
       },
-      close: () => pool.end(),
     };
-  } catch (err) {
-    await pool.end().catch(() => {});
-    throw err;
+  } catch (e) {
+    closing = true;
+    await c.end().catch(() => {});
+    throw e;
   }
 }
-
 module.exports = { openPostgres };
