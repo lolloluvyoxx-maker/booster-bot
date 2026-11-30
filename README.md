@@ -99,7 +99,13 @@ To use a second server for perks, invite the bot there, then run `,booster perks
 
 Manual `,booster sync` grants missing roles. **`,booster sweep` only previews** candidate IDs and the reason. Use `,booster sweep confirm` to run the check and start or continue the grace period. Real runs require a dedicated, editable access role, Kick Members in the perks guild and a writable Booster or moderation log in the source guild. The caller setting up the link must administer both servers, or be the configured bot owner. **After upgrading, run `,booster access <role ID>` again** to authorize the existing binding. Same-guild, shared, managed and privileged access roles are rejected.
 
-The first confirmed observation of ineligibility starts a **24-hour** grace. `,booster grace <1–720>` changes it in hours. Boosting again cancels pending removal. A complete scan checks both guilds before kicking; each candidate is checked again just before the request. Bots, owners, administrators and exempt members are protected. Use `,booster exempt add @role` in the main guild or `,booster protect add user|role <ID>` for additional exemptions (role IDs refer to the perks guild). The default breaker stops a run with more than **5 candidates or 10% of the perks guild**, even during grace. Change limits with `,booster limits <count 1–20> <percent 1–25>`. Check `,booster doctor` for requested intents, permissions, missing roles and last runs. A Discord kick cannot be rolled back; an API disconnect can leave its recorded outcome unconfirmed.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:f2827664e2382d0e57a2f079f853c00a5f612d223706e01991e20fc764ae9905 -->
+
+The first confirmed observation of ineligibility starts a **24-hour** grace. `,booster grace <1–720>` changes it in hours. Boosting again cancels pending removal. A complete scan checks both guilds before kicking; each candidate is checked again just before the request. Bots, owners, administrators and exempt members are protected. Use `,booster exempt add @role` in the main guild or `,booster protect add user|role <ID>` for additional exemptions (role IDs refer to the perks guild). The default breaker stops a run with more than **5 candidates or 10% of the perks guild**, even during grace. Change limits with `,booster limits <count 1–20> <percent 1–25>`. Check `,booster doctor` for requested intents, permissions, missing roles and last runs. A Discord kick cannot be rolled back; an API disconnect can leave its recorded outcome unconfirmed. Enable `,booster dm on` to notify newly pending members in runs below the breaker thresholds. A closed DM does not change eligibility.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 

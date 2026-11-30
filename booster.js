@@ -445,6 +445,18 @@ module.exports = function registerBooster({
               await ch.send({ content: text, allowedMentions: { parse: [] } });
             else console.warn("[booster breaker]", guild.id, text);
           },
+          notify: cfg.dm
+            ? async (id, until) => {
+                try {
+                  await client.users.send(id, {
+                    content: `Your access to ${pg.name} is pending removal because no boost was confirmed in ${guild.name}. Boosting again before <t:${Math.ceil(until / 1000)}:f> cancels removal.`,
+                    allowedMentions: { parse: [] },
+                  });
+                } catch (e) {
+                  if (e.code !== 50007) throw e;
+                }
+              }
+            : undefined,
           maxCount: cfg.maxKicks ?? 5,
           maxPercent: cfg.maxPercent ?? 10,
           dry: mode === "preview",

@@ -63,6 +63,7 @@ async function guardedSweep({
   state,
   persist,
   alert,
+  notify,
   dry,
   now = Date.now(),
   graceMs,
@@ -73,6 +74,7 @@ async function guardedSweep({
   target,
 }) {
   const result = { kicked: 0, candidates: [], pending: 0, blocked: false };
+  const started = [];
   const next = {},
     grants = [];
   for (const id of ids) {
@@ -80,10 +82,14 @@ async function guardedSweep({
     if (!row) continue;
     if (row.grant) grants.push(id);
     if (!row.candidate) continue;
-    const since =
-      state.target === target && Number.isSafeInteger(state.pending?.[id])
-        ? state.pending[id]
-        : now;
+    const recorded = state.pending?.[id];
+    const known =
+      state.target === target &&
+      Number.isSafeInteger(recorded) &&
+      recorded >= 0 &&
+      recorded <= now;
+    const since = known ? recorded : now;
+    if (!known) started.push(id);
     next[id] = since;
     result.candidates.push(id);
     if (now - since < graceMs) result.pending++;
@@ -115,6 +121,11 @@ async function guardedSweep({
     return result;
   }
   if (dry) return result;
+  if (notify)
+    for (const id of started) {
+      if (!valid()) throw new Error("configuration changed");
+      await notify(id, now + graceMs);
+    }
   for (const [id, since] of Object.entries(next)) {
     if (now - since < graceMs || state.pending[id] !== since) continue;
     const entry = {

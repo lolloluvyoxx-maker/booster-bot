@@ -59,3 +59,26 @@ test("fifty percent trips the percentage breaker even below the absolute cap", a
   assert.equal(r.blocked, true);
   assert.equal(alerts, 1);
 });
+
+test("invalid stored grace timestamps restart grace and notify once", async () => {
+  const notices = [];
+  const opts = {
+    ids: ["1"],
+    state: { target: "t", pending: { 1: -500000 } },
+    target: "t",
+    valid: () => true,
+    population: 100,
+    graceMs: 1000,
+    persist: async () => {},
+    alert: async () => {},
+    notify: async (id) => notices.push(id),
+    inspect: async () => ({
+      candidate: true,
+      kick: () => assert.fail("malformed grace must not authorize a kick"),
+    }),
+  };
+  await guardedSweep({ ...opts, now: 10000 });
+  await guardedSweep({ ...opts, now: 10200 });
+  assert.equal(opts.state.pending["1"], 10000);
+  assert.deepEqual(notices, ["1"]);
+});
