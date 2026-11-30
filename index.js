@@ -1081,6 +1081,7 @@ const xpWait = (g, xp, now) => {
 };
 
 // give reward roles up to `level`; with remove=true also take away the ones above it
+const {policy,assess,configure}=require("./levelling");
 const {desiredChanges,nextRetry}=require("./reward-reconcile");
 async function applyRewards(member, g, level, remove = false, above = 0) {
   const entries = Object.entries(g.levelRewards);
@@ -2000,6 +2001,14 @@ async function runLevelSync(m, p, preview, source) {
 def(["leveling", "levelling"], P.ManageGuild, async (m, a, p) => {
   const g = G(m.guild.id);
   const v = (a[0] || "").toLowerCase();
+  if(v==="config"){
+    if(a.length===1)return say(m,JSON.stringify(policy(g)));
+    const next=configure(policy(g),a.slice(1));if(!next)return usage(m,p,"levelling config range|min (length)|duplicate|exclude|multiplier — see README");
+    g.xpPolicy=next;save();await durable();return ok(m,"XP configuration saved");
+  }
+  if(v==="doctor")return say(m,["Storage: "+(postgres?"PostgreSQL":"local file"),"XP enabled: "+g.leveling,
+    "Manage Roles: "+!!m.guild.members.me?.permissions?.has(P.ManageRoles),"Unmanageable reward levels: "+(Object.entries(g.levelRewards).filter(([,id])=>!m.guild.roles.cache.get(id)?.editable).map(([n])=>n).join(", ")||"none"),
+    "Pending role retries: "+Object.values(g.xp).filter(u=>u.rewardRetry).length].join("\n"));
   if (v === "sync") {
     const args = a.slice(1);
     if (args.length === 1 && args[0].toLowerCase() === "cancel") {
@@ -2033,7 +2042,7 @@ def(["leveling", "levelling"], P.ManageGuild, async (m, a, p) => {
     const stats = total === null ? "the stored XP value is invalid" : `**${total} XP** • level **${levelOf(total).level}**`;
     const wait = Math.ceil(xpWait(g, current, Date.now()) / 1000);
     return say(m, [
-      `Leveling is **${g.leveling ? "on" : "off"}**. Ordinary messages earn 15–25 XP once every **${xpCooldown(g)}s** per member.`,
+      `Leveling is **${g.leveling ? "on" : "off"}**. Ordinary messages earn ${policy(g).min}–${policy(g).max} XP once every **${xpCooldown(g)}s** per member.`,
       `<@${target.id}>: ${stats}.`,
       g.leveling ? (wait ? `Next XP in **${wait}s**.` : "Ready to earn XP on the next eligible message.")
         : `Use \`${p}levelling on\` to start earning XP.`,
@@ -2049,7 +2058,7 @@ def(["leveling", "levelling"], P.ManageGuild, async (m, a, p) => {
   if (v !== "on" && v !== "off") return usage(m, p, "levelling <status|on|off|cooldown|sync>");
   g.leveling = v === "on";
   save();
-  return ok(m, g.leveling ? `leveling **enabled** — 15–25 XP per eligible message every **${xpCooldown(g)}s**` : "leveling **disabled**");
+  return ok(m, g.leveling ? `leveling **enabled** — ${policy(g).min}–${policy(g).max} XP per eligible message every **${xpCooldown(g)}s**` : "leveling **disabled**");
 });
 def("levelchannel", P.ManageGuild, async (m, a, p) => {
   const g = G(m.guild.id);
@@ -2290,7 +2299,7 @@ def("lbread", P.ManageGuild, async (m, a, p) => {
 
 def("addxp", P.ManageGuild, async (m, a, p) => {
   const mem = await getMember(m, a[0]);
-  const amt = parseInt(a[1], 10);
+  const amt = /^-?\d+$/.test(a[1]) && a.length===2 ? Number(a[1]) : NaN;
   if (!mem || isNaN(amt)) return usage(m, p, "addxp <@user> <amount>");
   if (Math.abs(amt) > 10_000_000) return err(m, "that amount is too big (max 10,000,000)");
   const g = G(m.guild.id), u = xpOf(g, mem.id);
@@ -2303,7 +2312,7 @@ def("addxp", P.ManageGuild, async (m, a, p) => {
 });
 def("setlevel", P.ManageGuild, async (m, a, p) => {
   const mem = await getMember(m, a[0]);
-  const lvl = parseInt(a[1], 10);
+  const lvl = /^\d+$/.test(a[1]) && a.length===2 ? Number(a[1]) : NaN;
   if (!mem || isNaN(lvl) || lvl < 0) return usage(m, p, "setlevel <@user> <level>");
   if (lvl > 1000) return err(m, "max level is 1000");
   const g = G(m.guild.id);
@@ -3785,7 +3794,8 @@ client.on("messageCreate", async (m) => {
     const previous = xpTotal(u.total);
     if (previous === null) return; // preserve unreadable stored progress for manual recovery
     const before = levelOf(previous).level;
-    const amount=15+Math.floor(Math.random()*11);
+    const eligible=assess(m,policy(g),now);if(!eligible)return;
+    const {amount}=eligible;
     if (postgres) {
       const accepted=await queueDb(async()=>{
         const row=await postgres.award(m.guild.id,m.author.id,amount,xpCooldown(g)*1000);
@@ -3797,6 +3807,7 @@ client.on("messageCreate", async (m) => {
       u.last=now;u.total=Math.min(Number.MAX_SAFE_INTEGER,previous+amount);save();
       if (!flushFile()) {u.total=previous;u.last=last;throw new Error("Could not save XP");}
     }
+    eligible.accepted();
     const total=u.total;
     const { level: after } = levelOf(total);
     const leveledUp = after > before;

@@ -535,3 +535,14 @@ test("perks binding requires destination authority; late booster join restores a
   const grants=[];await client.listeners("guildMemberAdd")[0]({id:NINA,guild:pg,roles:{cache:new Map(),add:async r=>grants.push(r)}});
   assert.deepEqual(grants,[ROLE]);
 });
+
+test("XP policy rejects invalid ranges and duplicate/excluded messages; role and channel weights apply",async()=>{
+  const {policy,configure,assess}=require("../levelling");
+  const f=fixture();f.msg.content=" hello ";f.msg.member.roles.cache.set(ROLE,{});
+  let cfg=policy({});assert.equal(configure(cfg,["range","20","10"]),null);
+  cfg=configure(cfg,["range","10","10"]);cfg=configure(cfg,["multiplier","role",ROLE,"2"]);
+  cfg=configure(cfg,["multiplier","channel",CHAN,"3"]);
+  const award=assess(f.msg,cfg,0);assert.equal(award.amount,60);award.accepted();
+  assert.equal(assess({...f.msg,content:"HELLO"},cfg,60000),null);
+  cfg=configure(cfg,["exclude","channel",CHAN,"on"]);assert.equal(assess(f.msg,cfg,999999),null);
+});
