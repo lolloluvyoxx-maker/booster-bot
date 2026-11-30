@@ -275,3 +275,22 @@ test("a Booster update repairs missing access in a perks-only setup without repe
     assert.deepEqual(acts, [ROLE]);
   } finally { client.guilds.cache.delete(CHAN); }
 });
+
+test("Booster removes perks when a booster leaves and reports the result as a compact card", async () => {
+  const f = fixture();
+  const booster = f.members.get(NINA), sent = [], removals = [];
+  booster.premiumSince = new Date();
+  f.cfg.booster = { ...f.cfg.booster, enabled: true, perksGuildId: CHAN, perksRoleId: ROLE, logChannel: CHAN };
+  f.guild.channels.cache.set(CHAN, { send: async (payload) => sent.push(payload) });
+  client.guilds.cache.set(CHAN, { name: "Perks", members: { fetch: async ({ user, force }) => {
+    assert.equal(user, NINA);
+    assert.equal(force, true);
+    return { roles: { cache: new Collection([[ROLE, {}]]), remove: async (role) => removals.push(role) } };
+  } } });
+  try {
+    await client.listeners("guildMemberRemove")[0](booster);
+    assert.deepEqual(removals, [ROLE]);
+    assert.equal(sent[0].files[0].name, "booster.png");
+    assert.match(sent[0].files[0].description, /access removed/);
+  } finally { client.guilds.cache.delete(CHAN); }
+});

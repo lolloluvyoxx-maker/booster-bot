@@ -129,6 +129,25 @@ test("prefix dispatch requires Manage Server, saves XP, and awards the next tier
   assert.equal(levelOf(cfg.xp[user.id].total).level, 26);
   assert.deepEqual(assigned, ["gold"]);
   assert.equal(announced.length, 1);
+  assert.match(announced[0].content, /^<@900> reached level \*\*26\*\*/);
+  assert.match(announced[0].content, /you earned <@&gold>/);
+  assert.deepEqual(announced[0].allowedMentions, { parse: [] });
+  assert.equal(announced[0].embeds, undefined);
+
+  // A Discord failure must be retried even if no other level is reached.
+  const userXp = cfg.xp[user.id];
+  userXp.last = 0;
+  userXp.total = cumulative(26) - 1;
+  const add = msg.member.roles.add;
+  msg.member.roles.add = async () => { throw Object.assign(new Error("missing permissions"), { code: 50013 }); };
+  await dispatch({ ...msg, content: "another message" });
+  assert.equal(userXp.rewardRetry, true);
+  assert.doesNotMatch(announced.at(-1).content, /earned/);
+  msg.member.roles.add = add;
+  userXp.last = 0;
+  await dispatch({ ...msg, content: "next message" });
+  assert.equal(userXp.rewardRetry, undefined);
+  assert.match(announced.at(-1).content, /you earned <@&gold>/);
 });
 
 test("levelreward map registers an existing Discord role without querying or editing members", async () => {

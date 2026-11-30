@@ -994,12 +994,29 @@ const xpOf = (g, uid) => (g.xp[uid] ||= { total: 0, last: 0 });
 
 // give reward roles up to `level`; with remove=true also take away the ones above it
 async function applyRewards(member, g, level, remove = false, above = 0) {
-  if (!member) return;
-  for (const [lvl, roleId] of Object.entries(g.levelRewards)) {
+  const entries = Object.entries(g.levelRewards);
+  if (!entries.length) return { added: [], failed: false };
+  if (!member) return { added: [], failed: true };
+  const added = [];
+  let failed = false;
+  for (const [lvl, roleId] of entries) {
     const has = member.roles.cache.has(roleId);
-    if (level >= Number(lvl) && Number(lvl) > above && !has) await member.roles.add(roleId).catch(() => {});
-    else if (remove && level < Number(lvl) && has) await member.roles.remove(roleId).catch(() => {});
+    try {
+      if (level >= Number(lvl) && Number(lvl) > above && !has) {
+        await member.roles.add(roleId);
+        added.push(roleId);
+      } else if (remove && level < Number(lvl) && has) await member.roles.remove(roleId);
+    } catch (e) {
+      failed = true;
+      console.error("[level reward]", roleId, e.code || e.name);
+    }
   }
+  return { added, failed };
+}
+
+function levelAnnouncement(g, m, level, total) {
+  const values = { user: `<@${m.author.id}>`, username: m.author.username, level, xp: total, server: m.guild.name };
+  return g.levelMessage.replace(/\{(user|username|level|xp|server)\}/g, (_, key) => values[key]);
 }
 // leaderboard / rank order: only members still in the server with xp
 async function rankingOf(guild) {
@@ -2853,27 +2870,85 @@ const isExempt = (member, cfg) => cfg.exemptRoles.some((r) => member.roles.cache
 const tpl = (t, member) => String(t).replaceAll("{user}", `<@${member.id}>`).replaceAll("{server}", member.guild.name);
 const perksGuildOf = (_c, cfg) => (cfg.perksGuildId ? client.guilds.cache.get(cfg.perksGuildId) : null);
 
-// a member started / stopped boosting
-async function applyBoost(member, boosting, notify = true) {
+// Boost logs use a compact member card, as in the server's original boost log.
+async function boostLogImage(member, boosting, detail, perks) {
+  const canvas = createCanvas(1920, 520), ctx = canvas.getContext("2d");
+  paintCard(ctx, 52, 52, 1816, 416, 64); paintBorder(ctx, 52, 52, 1816, 416, 64);
+  const avatar = member.user?.displayAvatarURL?.({ extension: "png", size: 256 });
+  const img = avatar ? await getImage(avatar).catch(() => null) : null;
+  ctx.textBaseline = "middle";
+  ctx.save(); ctx.beginPath(); ctx.arc(224, 154, 70, 0, Math.PI * 2); ctx.clip();
+  ctx.fillStyle = C.bottom; ctx.fillRect(154, 84, 140, 140);
+  if (img) ctx.drawImage(img, 154, 84, 140, 140);
+  ctx.restore();
+  ctx.beginPath(); ctx.arc(224, 154, 72, 0, Math.PI * 2); ctx.strokeStyle = C.pink; ctx.lineWidth = 5; ctx.stroke();
+  ctx.fillStyle = C.pink; ctx.beginPath(); ctx.arc(341, 110, 8, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = C.head; ctx.font = F("m", 27); ctx.fillText(boosting ? "SERVER BOOST" : "BOOST ENDED", 368, 111);
+  ctx.fillStyle = C.white; ctx.font = F("b", 58);
+  ctx.fillText(fit(ctx, safe(member.user?.username || member.displayName || "Member"), 1400), 333, 171);
+  ctx.fillStyle = C.desc; ctx.font = F("r", 28); ctx.fillText(`ID ${member.id}`, 333, 227);
+  ctx.fillStyle = C.line; ctx.fillRect(156, 260, 1608, 2); ctx.fillRect(156, 380, 1608, 2);
+  ctx.fillStyle = boosting ? C.pink : C.desc; ctx.font = F("m", 38);
+  ctx.fillText(fit(ctx, safe(detail), 1608), 156, 320);
+  ctx.fillStyle = C.foot; ctx.font = F("m", 27); ctx.fillText("BOOSTER", 156, 426);
+  ctx.textAlign = "right"; ctx.fillText(fit(ctx, safe(perks || member.guild.name).toUpperCase(), 1300), 1764, 426);
+  return canvas.toBuffer("image/png");
+}
+
+async function applyBoost(member, boosting, { notify = true, left = false } = {}) {
   const cfg = G(member.guild.id).booster;
   if (!cfg.enabled) return;
   const exempt = isExempt(member, cfg);
-  if (cfg.roleId) {
-    if (boosting && !member.roles.cache.has(cfg.roleId)) await member.roles.add(cfg.roleId).catch((e) => console.error("[boost role]", e.code || e.name));
-    else if (!boosting && !exempt && member.roles.cache.has(cfg.roleId)) await member.roles.remove(cfg.roleId).catch((e) => console.error("[boost role]", e.code || e.name));
-  }
+  const changeRole = async (target, role) => {
+    try {
+      if (boosting && !target.roles.cache.has(role)) await target.roles.add(role);
+      else if (!boosting && !exempt && target.roles.cache.has(role)) await target.roles.remove(role);
+      return true;
+    } catch (e) { console.error("[boost role]", e.code || e.name); return false; }
+  };
+  const localOk = !cfg.roleId || left || await changeRole(member, cfg.roleId);
   const pg = perksGuildOf(member.client, cfg);
-  if (pg && cfg.perksRoleId) {
-    const pm = await pg.members.fetch(member.id).catch(() => null);
-    if (pm) {
-      if (boosting && !pm.roles.cache.has(cfg.perksRoleId)) await pm.roles.add(cfg.perksRoleId).catch((e) => console.error("[boost perks]", e.code || e.name));
-      else if (!boosting && !exempt && pm.roles.cache.has(cfg.perksRoleId)) await pm.roles.remove(cfg.perksRoleId).catch((e) => console.error("[boost perks]", e.code || e.name));
+  let detail = boosting ? "boosting" : "stopped boosting";
+  if (cfg.perksRoleId) {
+    if (!boosting && exempt) detail += ", perks access kept (exempt)";
+    else if (!pg) detail += ", perks server unavailable";
+    else {
+      try {
+        const pm = await pg.members.fetch({ user: member.id, force: true });
+        detail += await changeRole(pm, cfg.perksRoleId)
+          ? (boosting ? ", perks access granted" : ", perks access removed")
+          : ", couldn't update perks access";
+      } catch (e) {
+        if (e.code === 10007) detail += ", not in the perks server";
+        else { detail += ", couldn't check perks membership"; console.error("[boost perks]", e.code || e.name); }
+      }
     }
   }
+  if (!localOk) detail += " · couldn't update booster role";
   if (!notify) return;
-  const text = tpl(boosting ? cfg.boostMsg : cfg.unboostMsg, member);
-  if (cfg.logChannel) member.guild.channels.cache.get(cfg.logChannel)?.send({ content: text, allowedMentions: { parse: [] } }).catch(() => {});
-  if (cfg.dm) member.send(text.replace(/<@\d+>/g, member.user.username)).catch(() => {});
+  const text = tpl(boosting ? cfg.boostMsg : cfg.unboostMsg, member).replaceAll(`<@${member.id}>`, () => member.user?.username || `Member ${member.id}`);
+  const log = cfg.logChannel && member.guild.channels.cache.get(cfg.logChannel);
+  if (log) {
+    const defaults = DEFAULTS().booster;
+    const custom = (boosting ? cfg.boostMsg !== defaults.boostMsg : cfg.unboostMsg !== defaults.unboostMsg) ? text : undefined;
+    try {
+      const png = await boostLogImage(member, boosting, detail, pg?.name);
+      await log.send({ content: custom, files: [new AttachmentBuilder(png, { name: "booster.png", description: detail })], allowedMentions: { parse: [] } });
+    } catch {
+      await log.send({ content: `${text} — ${detail}`.slice(0, 2000), allowedMentions: { parse: [] } }).catch((e) => console.error("[boost log]", e.code || e.name));
+    }
+  }
+  if (cfg.dm && !left) await member.send(text).catch(() => {});
+}
+
+const boostUpdates = new Map();
+async function queueBoost(member, boosting, options) {
+  const key = `${member.guild.id}:${member.id}`;
+  const current = (boostUpdates.get(key) || Promise.resolve()).then(() => applyBoost(member, boosting, options))
+    .catch((e) => console.error("[boost]", e.code || e.name));
+  boostUpdates.set(key, current);
+  try { await current; }
+  finally { if (boostUpdates.get(key) === current) boostUpdates.delete(key); }
 }
 // give the roles to everybody who is boosting right now
 async function syncBoosters(guild, cfg) {
@@ -2969,7 +3044,7 @@ def("booster", P.Administrator, async (m, a, p) => {
     if (off(a[1])) { cfg.perksGuildId = null; cfg.perksRoleId = null; save(); return ok(m, "perks server removed"); }
     const pg = m.client.guilds.cache.get(idOf(a[1]));
     if (!pg) return err(m, "i'm not in that server — invite me there first, then use its id");
-    cfg.perksGuildId = pg.id; cfg.perksRoleId = null; save();
+    if (cfg.perksGuildId !== pg.id) { cfg.perksGuildId = pg.id; cfg.perksRoleId = null; save(); }
     return ok(m, `perks server set to **${pg.name}** — now pick the role with ${p}booster access <role>`);
   }
   if (sub === "access") {
@@ -2981,7 +3056,10 @@ def("booster", P.Administrator, async (m, a, p) => {
     if (!role) return err(m, `couldn't find that role in **${pg.name}** (use its id or exact name)`);
     if (!role.editable || role.id === pg.id) return err(m, "i can't manage that role in the perks server.");
     cfg.perksRoleId = role.id; save();
-    return ok(m, `perks access role set to **${role.name}** in **${pg.name}**`);
+    const result = cfg.enabled ? await syncBoosters(m.guild, cfg) : null;
+    const status = !cfg.enabled ? "" : result ? ` · ${plural(result.perks, "access role")} granted${boosterIssues(result)}`
+      : ` — member sync failed; retry with ${p}booster sync`;
+    return ok(m, `perks access role set to **${role.name}** in **${pg.name}**${status}`);
   }
   if (sub === "log") {
     if (off(a[1])) { cfg.logChannel = null; save(); return ok(m, "booster log removed"); }
@@ -3267,15 +3345,25 @@ client.on("messageCreate", async (m) => {
     u.total += 15 + Math.floor(Math.random() * 11);
     const { level: after } = levelOf(u.total);
     save();
-    if (after > before) {
-      const text = g.levelMessage
-        .replaceAll("{user}", `${m.author}`).replaceAll("{username}", m.author.username)
-        .replaceAll("{level}", `${after}`).replaceAll("{xp}", `${u.total}`).replaceAll("{server}", m.guild.name);
+    const leveledUp = after > before;
+    if (leveledUp || u.rewardRetry) {
+      const alreadyEarned = Math.min(u.syncedRewardLevel ?? 0, before);
+      const { added, failed } = await applyRewards(m.member, g, after, false, alreadyEarned);
+      if (g.xp[m.author.id] === u) {
+        if (failed) u.rewardRetry = true; else delete u.rewardRetry;
+        save();
+      }
+      if (!leveledUp && !added.length) return;
+      const text = leveledUp ? levelAnnouncement(g, m, after, u.total) : `<@${m.author.id}>`;
       const configured = g.levelChannel && m.guild.channels.cache.get(g.levelChannel);
       const ch = configured?.isSendable?.() ? configured : m.channel;
-      ch.send({ embeds: [embed(text)] }).catch(() => {});
-      const alreadyEarned = Math.min(u.syncedRewardLevel ?? 0, before);
-      await applyRewards(m.member, g, after, false, alreadyEarned);
+      const earned = added.length ? ` you earned ${added.map((id) => `<@&${id}>`).join(", ")}.` : "";
+      const payload = { content: (text + earned).slice(0, 2000), allowedMentions: { parse: [] } };
+      try { await ch.send(payload); }
+      catch (e) {
+        console.error("[level announcement]", e.code || e.name);
+        if (ch !== m.channel) await m.channel.send(payload).catch(() => {});
+      }
     }
   }
 });
@@ -3285,10 +3373,13 @@ client.on("guildMemberUpdate", async (o, n) => {
   if (o.partial) {
     // we don't know the old state: only hand out a missing booster role
     const cfg = G(n.guild.id).booster;
-    if (is && cfg.enabled && (cfg.roleId || cfg.perksRoleId)) applyBoost(n, true, false).catch((e) => console.error("[boost]", e.message));
+    if (is && cfg.enabled && (cfg.roleId || cfg.perksRoleId)) await queueBoost(n, true, { notify: false });
     return;
   }
-  if (!!o.premiumSince !== is) applyBoost(n, is).catch((e) => console.error("[boost]", e.message));
+  if (!!o.premiumSince !== is) await queueBoost(n, is);
+});
+client.on("guildMemberRemove", async (member) => {
+  if (member.premiumSince) await queueBoost(member, false, { left: true });
 });
 client.on("guildMemberAdd", async (mem) => {
   const cfg = pjCfg(mem.guild.id);
