@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS xx_pre_rows_backup(id integer PRIMARY KEY,data json N
 CREATE TABLE IF NOT EXISTS member_xp(guild_id text NOT NULL,user_id text NOT NULL,total bigint NOT NULL CHECK(total BETWEEN 0 AND 9007199254740991),
  last_award_at bigint NOT NULL DEFAULT 0,synced_reward_level integer NOT NULL DEFAULT 0,reward_retry json,extra json NOT NULL DEFAULT '{}',
  updated_at timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(guild_id,user_id));
+ALTER TABLE member_xp ADD COLUMN IF NOT EXISTS present boolean NOT NULL DEFAULT true;
 CREATE INDEX IF NOT EXISTS xp_rank_order ON member_xp(guild_id,total DESC,user_id);
 CREATE TABLE IF NOT EXISTS booster_state(guild_id text PRIMARY KEY,data json NOT NULL);
 `;
@@ -41,12 +42,12 @@ async function openPostgres(connectionString,seed,{onLost}={}){
     for(const [key,val] of parts.xp){
       if(previous.xp.get(key)===val) continue;
       const [g,u]=key.split(":"),{total,last,syncedRewardLevel=0,rewardRetry,...extra}=JSON.parse(val);
-      changed.push({g,u,total,last,floor:safe(syncedRewardLevel,"reward level"),retry:rewardRetry,extra});
+      changed.push({g,u,total,last,floor:safe(syncedRewardLevel,"reward level"),retry:rewardRetry,present:!extra.leftAt,extra});
     }
-    if(changed.length) await c.query(`INSERT INTO member_xp(guild_id,user_id,total,last_award_at,synced_reward_level,reward_retry,extra)
-      SELECT g,u,total,last,floor,retry,extra FROM json_to_recordset($1::json) AS t(g text,u text,total bigint,last bigint,floor int,retry json,extra json)
+    if(changed.length) await c.query(`INSERT INTO member_xp(guild_id,user_id,total,last_award_at,synced_reward_level,reward_retry,present,extra)
+      SELECT g,u,total,last,floor,retry,present,extra FROM json_to_recordset($1::json) AS t(g text,u text,total bigint,last bigint,floor int,retry json,present boolean,extra json)
       ON CONFLICT(guild_id,user_id) DO UPDATE SET total=excluded.total,last_award_at=excluded.last_award_at,
-      synced_reward_level=excluded.synced_reward_level,reward_retry=excluded.reward_retry,extra=excluded.extra,updated_at=now()`,[JSON.stringify(changed)]);
+      synced_reward_level=excluded.synced_reward_level,reward_retry=excluded.reward_retry,present=excluded.present,extra=excluded.extra,updated_at=now()`,[JSON.stringify(changed)]);
     const removed=[...previous.xp.keys()].filter(k=>!parts.xp.has(k)).map(k=>k.split(":"));
     if(removed.length) await c.query("DELETE FROM member_xp WHERE (guild_id,user_id) IN (SELECT r->>0,r->>1 FROM json_array_elements($1) r)",[JSON.stringify(removed)]);
     for(const [g,v] of parts.boosters) if(previous.boosters.get(g)!==v)
@@ -74,6 +75,14 @@ async function openPostgres(connectionString,seed,{onLost}={}){
     previous=split(data);
     return {data,
       write:state=>run(async()=>{const parts=split(state);await tx(()=>persist(parts));previous=parts}),
+      rank:(g,u)=>run(async()=>Number((await c.query(`SELECT pos FROM (SELECT user_id,row_number() OVER (ORDER BY total DESC,user_id) pos
+        FROM member_xp WHERE guild_id=$1 AND present AND total>0) ranked WHERE user_id=$2`,[g,u])).rows[0]?.pos||0)),
+      page:(g,offset)=>run(async()=>{
+        const total=Number((await c.query("SELECT count(*) n FROM member_xp WHERE guild_id=$1 AND present AND total>0",[g])).rows[0].n);
+        const start=Math.min(Math.max(0,offset),Math.max(0,Math.floor((total-1)/10)*10));
+        const {rows}=await c.query("SELECT user_id,total FROM member_xp WHERE guild_id=$1 AND present AND total>0 ORDER BY total DESC,user_id LIMIT 10 OFFSET $2",[g,start]);
+        return {total,rows:rows.map(r=>[r.user_id,{total:Number(r.total)}])};
+      }),
       award:(g,u,amount,cooldown)=>run(async()=>{
         safe(amount,"award");safe(cooldown,"cooldown");
         const {rows:[r]}=await c.query(`INSERT INTO member_xp(guild_id,user_id,total,last_award_at)

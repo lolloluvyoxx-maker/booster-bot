@@ -749,6 +749,13 @@ async function caseReply(m, id, type, user, reason, extra = {}) {
   return m.reply({ files: [new AttachmentBuilder(buf, { name: "case.png" })], allowedMentions: { parse: [], repliedUser: false } }).catch((e) => { console.error("[case send]", e.message); return null; });
 }
 
+const {renderLimited,cached:rankCache}=require("./rank-service");
+async function rankAvatar(url) {
+  if (url.startsWith("data:image/")) return loadImage(url); // local preview
+  const hit=imgCache.get(url);if(hit && Date.now()-hit.t<600000)return hit.img;
+  const img=await loadImage(await discordAttachment(url,2*1024*1024));
+  imgCache.set(url,{img,t:Date.now()});if(imgCache.size>300)imgCache.delete(imgCache.keys().next().value);return img;
+}
 async function renderRank(o) {
   const W = 1920, CX = 52, CY = 52, CW = 1816, CH = 496, H = CH + 104, R = 1764, X0 = 591;
   const canvas = createCanvas(W, H), ctx = canvas.getContext("2d");
@@ -764,11 +771,11 @@ async function renderRank(o) {
   ctx.fillStyle = "#3a3a40"; ctx.fillRect(AX - AR, AY - AR, AR * 2, AR * 2);
   try {
     if (!o.avatar) throw new Error("no avatar");
-    const img = await getImage(o.avatar);
+    const img = await rankAvatar(o.avatar);
     ctx.drawImage(img, AX - AR, AY - AR, AR * 2, AR * 2);
   } catch {
     ctx.fillStyle = C.white; ctx.font = F("b", 100); ctx.textAlign = "center"; ctx.textBaseline = "middle";
-    ctx.fillText(name[0].toUpperCase(), AX, AY);
+    ctx.fillText([...name][0].toUpperCase(), AX, AY);
   }
   ctx.restore();
 
@@ -871,10 +878,11 @@ const avatarOf = (u) => u.displayAvatarURL({ extension: "png", size: 256 });
 
 async function lbPayload(guild, client, page, ownerId, all = null) {
   const g = G(guild.id);
-  all ??= await rankingOf(guild);
-  const pages = Math.max(1, Math.ceil(all.length / 10));
+  const result=postgres ? await rankCache("page:"+guild.id+":"+page,()=>postgres.page(guild.id,(page-1)*10)) : null;
+  all ??= result?.rows ?? await rankingOf(guild);
+  const pages = Math.max(1, Math.ceil((result?.total ?? all.length) / 10));
   page = Math.min(Math.max(page || 1, 1), pages);
-  const blocks = await Promise.all(all.slice((page - 1) * 10, page * 10).map(async ([id, u], i) => {
+  const blocks = await Promise.all((result ? all : all.slice((page - 1) * 10, page * 10)).map(async ([id, u], i) => {
     const usr = await client.users.fetch(id).catch(() => null);
     return { lb: { rank: (page - 1) * 10 + i + 1, name: usr?.username ?? "unknown user", level: levelOf(u.total).level, xp: u.total,
       avatar: usr ? usr.displayAvatarURL({ extension: "png", size: 128 }) : null } };
@@ -2001,6 +2009,10 @@ async function runLevelSync(m, p, preview, source) {
 def(["leveling", "levelling"], P.ManageGuild, async (m, a, p) => {
   const g = G(m.guild.id);
   const v = (a[0] || "").toLowerCase();
+  if(v==="purge"){
+    if(a.length!==2 || !/^(?:0|[1-9]\d{0,2})$/.test(a[1]))return usage(m,p,"levelling purge <0–999 days; 0 disables>");
+    g.purgeDays=Number(a[1]);save();return ok(m,"Confirmed former members: purge after "+g.purgeDays+" days (0 = retain)");
+  }
   if(v==="config"){
     if(a.length===1)return say(m,JSON.stringify(policy(g)));
     const next=configure(policy(g),a.slice(1));if(!next)return usage(m,p,"levelling config range|min (length)|duplicate|exclude|multiplier — see README");
@@ -2128,12 +2140,12 @@ def("rank", null, async (m, a) => {
   if (!user || user.bot) return err(m, "choose a human member of this server");
   const total = xpTotal(G(m.guild.id).xp[user.id]?.total) ?? 0;
   const { level, into } = levelOf(total), next = need(level);
-  const ranking = total > 0 ? await rankingOf(m.guild, true) : [];
-  const rank = ranking === null ? null : ranking.findIndex(([id]) => id === user.id) + 1;
+  const ranking = !postgres && total > 0 ? await rankingOf(m.guild, true) : [];
+  const rank = postgres ? (rosterReady.has(m.guild.id) ? await rankCache("rank:"+m.guild.id+":"+user.id,()=>postgres.rank(m.guild.id,user.id)) : null) : ranking === null ? null : ranking.findIndex(([id]) => id === user.id) + 1;
   try {
-    const png = await renderRank({ guild: m.guild.name, name: mem?.displayName ?? user.globalName ?? user.username,
+    const png = await renderLimited(m.author.id,()=>renderRank({ guild: m.guild.name, name: mem?.displayName ?? user.globalName ?? user.username,
       username: user.username, avatar: mem?.displayAvatarURL?.({ extension: "png", size: 256 }) ??
-        user.displayAvatarURL?.({ extension: "png", size: 256 }), level, into, need: next, rank });
+        user.displayAvatarURL?.({ extension: "png", size: 256 }), level, into, need: next, rank }));
     return await m.reply({ files: [new AttachmentBuilder(png, { name: "rank.png" })],
       allowedMentions: { parse: [], repliedUser: false } });
   } catch {
@@ -2141,8 +2153,9 @@ def("rank", null, async (m, a) => {
   }
 });
 def(["leaderboard", "lb"], null, async (m) => {
-  const ranking = await rankingOf(m.guild);
-  if (!ranking.length) return info(m, "no xp data yet");
+  if(postgres && !rosterReady.has(m.guild.id)) return info(m,"member roster is being verified; retry shortly");
+  const ranking = postgres ? null : await rankingOf(m.guild);
+  if (ranking && !ranking.length) return info(m, "no xp data yet");
   const payload = await lbPayload(m.guild, m.client, 1, m.author.id, ranking);
   return m.reply({ ...payload, allowedMentions: { parse: [], repliedUser: false } }).catch((e) => console.error("[lb]", e.message));
 });
@@ -3599,6 +3612,32 @@ def("synccategory", P.ManageChannels, async (m) => {
 // ---------------------------------------------------------------------
 //  Events
 // ---------------------------------------------------------------------
+const rosterReady=new Set(), rosterVersion=new Map(), rosterRuns=new Set();
+async function refreshRoster(guild){
+  if(!postgres || rosterRuns.has(guild.id))return;
+  rosterRuns.add(guild.id);const version=rosterVersion.get(guild.id)||0;
+  try{
+    const roster=await listBoostMembers(guild,AbortSignal.timeout(180000));
+    await withXpGuild(guild.id,async()=>{
+      if(version!==(rosterVersion.get(guild.id)||0))return;
+      const g=G(guild.id), now=Date.now();
+      for(const [id,xp] of Object.entries(g.xp)){
+        if(roster.has(id)){if(xp.leftAt){delete xp.leftAt;save();}}
+        else if(!xp.leftAt){xp.leftAt=now;save();}
+        else if(g.purgeDays>0 && now-xp.leftAt>=g.purgeDays*86400000){delete g.xp[id];save();}
+      }
+      await durable();rosterReady.add(guild.id);
+    });
+  }catch(e){rosterReady.delete(guild.id);console.error("[roster]",e.code||e.name);}
+  finally{rosterRuns.delete(guild.id);}
+}
+function membership(mem,present){
+  rosterVersion.set(mem.guild.id,(rosterVersion.get(mem.guild.id)||0)+1);
+  return withXpGuild(mem.guild.id,async()=>{
+    const xp=G(mem.guild.id).xp[mem.id];if(!xp)return;
+    if(present)delete xp.leftAt;else xp.leftAt=Date.now();save();await durable();
+  });
+}
 const rewardRuns=new Map();
 async function reconcileRewardMember(guild,id,member,rejoin=false) {
   return withXpGuild(guild.id,async()=>{
@@ -3635,6 +3674,8 @@ client.on("roleDelete",role=>{if(role.guild)reconcileRewards(role.guild).catch((
 client.once(Events.ClientReady, () => {
   console.log(`logged in as ${client.user.tag}`);
   const tick = () => runAutoBoosters().catch((e) => console.error("[booster autosweep]", e.code || e.name));
+  const rosterTick=async()=>{for(const g of client.guilds.cache.values())await refreshRoster(g);};
+  rosterTick();setInterval(rosterTick,600000).unref();
   tick(); rewardTick(); setInterval(rewardTick,300000).unref();
   setInterval(tick, BOOSTER_INTERVAL_MS).unref();
 });
@@ -3849,9 +3890,11 @@ client.on("guildMemberAvailable", async (member) => {
   if (member.premiumSince) await queueBoost(member, true, { notify: false });
 });
 client.on("guildMemberRemove", async (member) => {
+  await membership(member,false);
   if (member.premiumSince) await queueBoost(member, false, { left: true });
 });
 client.on("guildMemberAdd", async (mem) => {
+  await membership(mem,true);
   await reconcileRewardMember(mem.guild,mem.id,mem,true);
   const cfg = pjCfg(mem.guild.id);
   if (cfg.enabled && cfg.channelIds.length) runPingOnJoin(mem, cfg).catch((e) => console.error("[pingonjoin]", e.message));

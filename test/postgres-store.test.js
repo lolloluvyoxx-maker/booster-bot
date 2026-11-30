@@ -28,5 +28,9 @@ test("migration, exclusive lease, concurrent cooldown awards, backup and restart
     await db.award("1","3",17,60000);process.kill(process.pid,"SIGKILL")})()`],{cwd:require("node:path").resolve(__dirname,".."),env:{...process.env,TEST_CRASH_URL:url.href}});
   assert.equal(child.signal,"SIGKILL"); db=await openPostgres(url.href,()=>assert.fail());
   assert.equal(db.data.guilds["1"].xp["3"].total,17);
+  await admin.query('INSERT INTO '+schema+".member_xp(guild_id,user_id,total,present) SELECT '5', i::text,i,i!=10000 FROM generate_series(1,10000) i");
+  const start=performance.now();assert.equal(await db.rank("5","9998"),2);
+  const ms=performance.now()-start;t.diagnostic("SQL rank, 10k rows: "+ms.toFixed(2)+" ms");assert.ok(ms<200);
+  assert.equal((await db.page("5",0)).rows[0][0],"9999");
   assert.equal((await admin.query('SELECT data FROM '+schema+'.xx_pre_rows_backup')).rows[0].data.guilds["1"].xp["2"].total,"20");
 });
