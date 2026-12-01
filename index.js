@@ -3455,7 +3455,10 @@ function deliverLevelAnnouncements(guild) {
         const channel = guild.channels.cache.get(id) || await guild.channels.fetch?.(id);
         if (!channel?.isSendable?.()) throw new Error("Level announcement channel unavailable");
         try {
-          await channel.send({content:entry.content,allowedMentions:{parse:[]},nonce:entry.id,enforceNonce:true});
+          // Older queued entries lack the member ID; do not guess it from a custom template.
+          const allowedMentions = {parse:[]};
+          if (typeof entry.userId === "string" && /^\d{1,20}$/.test(entry.userId)) allowedMentions.users = [entry.userId];
+          await channel.send({content:entry.content,allowedMentions,nonce:entry.id,enforceNonce:true});
         } catch(e) {
           // These errors refer to this payload, not the availability of the channel.
           if (![50035,200000].includes(Number(e.code))) throw e;

@@ -839,9 +839,35 @@ test("20 members each get every crossed level in the configured channel, with no
   for(const id of authors) {
     const own=posted.filter(p=>p.content.startsWith("<@"+id+">"));
     assert.deepEqual(own.map(p=>Number(p.content.match(/\*\*(\d+)\*\*/)[1])),[1,2,3]);
+    for (const announcement of own) assert.deepEqual(announcement.allowedMentions,{parse:[],users:[id]});
   }
   assert.equal(posted.length,60);
   assert.equal(new Set(posted.map(p=>p.nonce)).size,60);
+});
+
+test("level announcements allow only the levelled member's mention, including after retry", async t => {
+  const {deliverLevelAnnouncements}=require("../index");
+  const f=fixture(), dest="100000000000000051", posted=[];
+  f.cfg.leveling=true; f.cfg.levelChannel=dest; f.cfg.xpPolicy={min:100,max:100};
+  f.cfg.levelMessage=`{user} reached level **{level}** <@${NINA}> @everyone`;
+  let available=false;
+  const now=Date.now(), clock=t.mock.method(Date,"now",()=>now);
+  f.guild.channels.cache.set(dest,{isSendable:()=>true,send:async payload=>{
+    if (!available) throw Object.assign(Error("denied"),{code:50013});
+    posted.push(payload);
+  }});
+  await client.listeners("messageCreate")[0]({...f.msg,content:"ordinary chat"});
+  const saved=JSON.parse(fs.readFileSync(process.env.CONFIG_PATH,"utf8"));
+  assert.equal(saved.guilds[f.guild.id].pendingLevelAnnouncements[0].userId,ALEX);
+  // Legacy entries have no reliable member ID; never infer one from a custom template.
+  f.cfg.pendingLevelAnnouncements.push({id:"legacy",channelId:dest,content:`<@${NINA}> old`});
+  available=true;
+  clock.mock.mockImplementation(()=>now+16000);
+  await deliverLevelAnnouncements(f.guild);
+  assert.equal(posted.length,2);
+  assert.match(posted[0].content,new RegExp(`^<@${ALEX}>`));
+  assert.deepEqual(posted[0].allowedMentions,{parse:[],users:[ALEX]});
+  assert.deepEqual(posted[1].allowedMentions,{parse:[]});
 });
 
 test("a rejected individual announcement stays queued without holding up later members", async t => {
