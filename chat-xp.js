@@ -39,6 +39,7 @@ module.exports =
         (_, index) => ({
           id: require("node:crypto").randomBytes(12).toString("hex"),
           channelId: destination,
+          userId: m.author.id,
           content: levelAnnouncement(g,m,before + index + 1,total).slice(0,2000),
         }),
       );

@@ -175,7 +175,7 @@ test("configured announcements commit with XP, survive restart, and acknowledge 
   let db;
   t.after(async()=>{await db?.close();await admin.query("DROP SCHEMA "+schema+" CASCADE");await admin.end();});
   db=await openPostgres(url.href,()=>({guilds:{},afk:{}}));
-  const entry=(id)=>({id,channelId:"42",content:"reached level "+id});
+  const entry=(id)=>({id,channelId:"42",userId:"92",content:"reached level "+id});
   await assert.rejects(db.award("91","92",500,60000,[entry("1"),entry("1")]),{code:"23505"});
   assert.equal(await db.rank("91","92"),0);
   const expected=[1,2,3].map(n=>entry(String(n)));
