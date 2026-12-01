@@ -35,14 +35,25 @@ module.exports =
       const previous = xpTotal(u.total);
       if (previous === null) return; // preserve unreadable stored progress for manual recovery
       const {levelOf, cumulative} = progression(g);
-      const before = levelOf(previous).level;
-      const eligible = source === "chat" ? assess(m, settings, now) : assessActivity(m, settings, source);
+      const eligible = source === "chat" ? assess(m, settings, now) : assessActivity(m, settings, source, now);
       if (!eligible) return;
+      // Adopt only a verified, mapped role for a member without an XP record.
+      let adopted = 0;
+      if (!existing && settings.adoptRoles && m.member?.id === m.author.id) {
+        for (const [key,id] of Object.entries(g.levelRewards || {})) {
+          const level=Number(key);
+          if (Number.isInteger(level) && level>adopted && level<=1000 &&
+              id !== m.guild.id && m.member.roles?.cache?.has(id) && m.guild.roles?.cache?.has(id)) adopted=level;
+        }
+      }
+      const base = Math.max(previous,cumulative(adopted));
+      const before = levelOf(base).level;
       const cap = settings.maxLevel ? cumulative(settings.maxLevel) : Number.MAX_SAFE_INTEGER;
       // Bound the number of individual announcements an extreme custom
       // per-word award and low-cost curve can generate from a single event.
       const eventCap = cumulative(before + 100);
-      const amount = Math.min(Math.max(1,Math.round(eligible.amount*(m.xpFactor ?? 1))), cap - previous, eventCap - previous);
+      const gained = Math.max(0,Math.min(Math.max(1,Math.round(eligible.amount*(m.xpFactor ?? 1))), cap - base, eventCap - base));
+      const amount = base - previous + gained;
       if (amount <= 0) return;
       const destination = g.levelAnnouncements === false ? null : g.levelChannel;
       const makeAnnouncements = total => Array.from(
@@ -65,9 +76,11 @@ module.exports =
             destination ? makeAnnouncements(Math.min(Number.MAX_SAFE_INTEGER, previous + amount)) : [],
             previous,
             source,
+            adopted,
           );
           if (row) {
             Object.assign(u, { total: row.total, last: row.last, ...(row.activityLast ? {activityLast:row.activityLast} : {}) });
+            if (adopted) u.syncedRewardLevel=adopted;
             g.xp[m.author.id] = u;
           }
           return !!row;
@@ -75,6 +88,7 @@ module.exports =
         if (!accepted) return;
       } else {
         const {last, activityLast} = u;
+        if (adopted) u.syncedRewardLevel=adopted;
         g.xp[m.author.id] = u;
         if (source === "chat") u.last = now;
         else u.activityLast = {...activityLast,[source]:now};
@@ -85,6 +99,7 @@ module.exports =
           fileEntry(m.guild.id, m.author.id, u.total - previous, u.total, {
             source,
             actor: m.author.id,
+            ...(adopted ? {reason:"existing reward role and eligible "+source} : {}),
           }),
         );
         const pending = destination ? (g.pendingLevelAnnouncements ??= []) : null;

@@ -201,6 +201,15 @@ test("configured announcements commit with XP, survive restart, and acknowledge 
   await db.acknowledgeLevelAnnouncement("91","2");
   assert.deepEqual(await db.pendingLevelAnnouncements("91",now+360000),[expected[0],expected[2]]);
 
+  await assert.rejects(db.award("91","94",270,60000,[entry("1")],0,"chat",2),{code:"23505"});
+  assert.equal((await admin.query(`SELECT total FROM ${schema}.member_xp WHERE guild_id='91' AND user_id='94'`)).rowCount,0);
+  assert.equal((await db.award("91","94",270,60000,[],0,"chat",2)).syncedRewardLevel,2);
+  assert.equal((await db.history("91","94"))[0].reason,"existing reward role and eligible chat");
+  await db.close();db=null;
+  db=await openPostgres(url.href,()=>assert.fail());
+  assert.equal(db.data.guilds["91"].xp["94"].total,270);
+  assert.equal(db.data.guilds["91"].xp["94"].syncedRewardLevel,2);
+
   // A real row lock stalls the XP writer. Delivery still uses its own connections.
   await admin.query("BEGIN");
   let pendingAward;

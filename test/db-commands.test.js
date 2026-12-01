@@ -32,7 +32,7 @@ function fixture() {
     attachments: new Collection(), mentions: { users: new Collection() },
     reply: async (payload) => { replies.push(payload); },
   };
-  const run = (content) => dispatch({ ...message, content: "!db " + content });
+  const run = (content) => dispatch({ ...message, content: ",db " + content });
   return { dms, replies, message, run };
 }
 

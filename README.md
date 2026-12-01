@@ -146,7 +146,13 @@ Existing installations continue periodic role reconciliation until explicitly op
 - `,levelling cooldown <5–300>`; `,levelling config range <min> <max>` (1–1000); `config length <1–1000>`; `config duplicate <0–3600>` seconds; `config exclude channel|role <ID> on|off`; `config multiplier channel|role <ID> <0.1–10>` or `config multiplier boost <0.1–10>`. Use the full `,levelling config` prefix for each. Highest matching role multiplier × channel multiplier × booster multiplier; round once, minimum 1 XP.
 - `,levelreward mode stack|replace`: stack is the default. Replace keeps the highest eligible mapped role. Only configured reward IDs are managed. A confirmed sync preserves previous progress; routine awards do not backfill below the recovered floor. Rejoining restores the configured rewards. Reconciliation runs every five minutes, in batches, and after relevant Discord role events. Failed periodic attempts back off up to six hours.
 - `,rank [@member]`, `,lb` and `,leaderboard` show the active guild leaderboard; ties use ascending user ID. PostgreSQL ranking waits for roster verification. Pages are cached for three seconds. Former members are retained by default; `,levelling purge <days>` allows removal of XP after a verified absence (0 disables, PostgreSQL roster job). History is retained.
-- Slash equivalents: `/rank`, `/leaderboard`, `/levelling status|config|doctor`. Install with the bot and `applications.commands` scopes. Configuration, history and undo require **Manage Server** or the configured bot owner. Use `,levelling history @member` for the latest ten XP changes and `,levelling undo @member` to reverse the most recent outstanding manual delta while preserving intervening chat XP.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:e42824fe7e4fe484c35b2f40fad32f197cd9bef15b25a20cb1352328c20caabb -->
+
+- Commands always use the comma prefix. On startup the bot removes its old slash command registrations, including guild registrations. Configuration, history and undo require **Manage Server** or the configured bot owner. Use `,levelling history @member` for the latest ten XP changes and `,levelling undo @member` to reverse the most recent outstanding manual delta while preserving intervening organic XP.
+
+<!-- /coderabbit-ai-generated:v1 -->
 - `,lbread apply` and `,levelling sync` never reduce existing XP. `,lbread export` sends the roster CSV by DM; open DMs before running it.
 
 <!-- coderabbit-ai-generated:v1 -->
@@ -169,13 +175,42 @@ Use `,levelling config arcane` to use linear progression on a server that has no
 | `,levelling config voice on\|off` | Opt into voice XP. Only unmuted, undeafened members count toward the quorum. Use `config voice members <1–99>` and `config voice antiafk on\|off`. The local anti-AFK rule reduces awards after three hours of continuous eligibility. |
 | `,levelling config voice\|reaction <min> <max> <seconds>` | Set a source's award range and cooldown separately from chat. Defaults: 3 minutes for voice, 5 minutes for reactions. |
 | `,levelchannel #levels\|here\|off` | Choose where announcements go or pause them. Already pending announcements are retained when paused. |
-| `,level` or `/level` | Alias for the existing rank command. |
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:ba0aafc8c3ae4620c7b2982763c336c4a2c029d315cd5c7955d34f01d0231ba9 -->
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:8bcda3baf227004d5777f6b8cd1d6bc8fd74401314716060afb0b11672ac5941 -->
+
+Use `,level` as an alias for `,rank`.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 The announcement template accepts the existing tags and Arcane-style user tags: `{user.mention}`, `{user.name}`, `{user.username}`, `{user.id}`, `{user.level}`, `{user.previous_level}`, `{user.next_level}`, `{user.xp}` (progress within the announced level) and `{user.required_xp}` (cost to advance from that level). One announcement is queued for each level crossed when a dedicated channel is configured.
 
 Reference: [Arcane leveling settings](https://docs.arcane.bot/plugins/leveling/setup/xp-options). The bot's management interface is Discord commands. Arcane's dashboard, vote bonuses, hosted leaderboards, and premium template directives are not included.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:555fe7457eb72381d143a5d6af60b357a96c7a5a5823941f959f71a68fb99e9c -->
+
+### Importing progress and using the reference archive
+
+`arcane-leveling.zip` is the comparison source, not a second service. Start only this repository's `npm start` entry point. Chat, reactions and voice all write through the same XP and announcement code.
+
+- Attach a CSV or JSON export and use `,lbread preview`, then `,lbread apply` to save. Include `user_id` and either `xp` or `level` (or both); JSON IDs must be strings. JSON arrays, `players` / `users` arrays, and maps keyed by Discord ID are supported. Imports are limited to current human members. The stored result is the highest of the existing XP, imported XP and the threshold for the exported level under this server's curve.
+- Enable `,levelling config adoptroles on` to pick up the highest mapped reward role on the first eligible activity of a member without an XP record. It does not send historical level-up notices. It is off by default; use `,levelling sync` to review or recover existing records in bulk.
+- Use `,levelling config bonus global 1.5 60` for a one-hour server bonus, or `,levelling config bonus user @member 2 30` for a member. Role and channel targets work the same way. Omit minutes for a permanent bonus; replace the multiplier with `off` to delete it. Existing stacking modes still apply. Rules for a category also cover its channels and their threads.
+- Existing level-up templates also accept `{level.previous}` and `{server.name}`. Use the existing level channel and template commands to configure notifications.
+
+The archive runs a separate bot with a different progression convention and cooldowns held in memory. This integration retains existing curves, PostgreSQL cooldowns and the persistent queue for announcements in the configured channel.
+
 ### Upgrade and rollback on Railway
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 

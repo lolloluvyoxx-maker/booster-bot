@@ -117,8 +117,9 @@ async function commitXp(id,state,next,meta={source:"sync"}) {
 function fileEntry(guild_id,user_id,delta,total,{source,actor,reason=source,undo}){
   return {id:require("node:crypto").randomUUID(),guild_id,user_id,at:new Date().toISOString(),delta,total,source,actor,reason,undo_of:undo};
 }
+const COMMAND_PREFIX = ",";
 const DEFAULTS = () => ({
-  prefix: ",", modlog: null, immuneRoles: [], dmOnAction: true, requireReason: false,
+  prefix: COMMAND_PREFIX, modlog: null, immuneRoles: [], dmOnAction: true, requireReason: false,
   leveling: false, levelCooldown: 60, levelChannel: null, levelMessage: "{user} reached level **{level}**",
   levelRewards: {}, xp: {}, cases: [], caseSeq: 0, modImport: {}, modLive: {},
   pingOnJoin: { enabled: false, channelIds: [], card: true, ghost: false, message: "welcome {user} to {server}! you're member #{count}." },
@@ -132,6 +133,7 @@ const DEFAULTS = () => ({
 });
 function G(id) {
   const cur = (db.guilds[id] ||= {});
+  cur.prefix = COMMAND_PREFIX;
   for (const [k, v] of Object.entries(DEFAULTS())) {
     if (!(k in cur)) cur[k] = v;
     else if (v && typeof v === "object" && !Array.isArray(v) && cur[k] && typeof cur[k] === "object")
@@ -235,7 +237,7 @@ const PAGES = {
     ["clearsnipes", "", "clear all sniped deletes, edits, and removed reactions"],
     ["editsnipe", "[n]", "show the original text of the last edited message"],
     ["pingonjoin", "[on|off|channel #ch…|channel remove #ch|message <text|reset>|card <on|off>|ghost <on|off>|test]", "ping & welcome new members in a channel when they join"],
-    ["prefix", "[new prefix|reset]", "view or change this server's command prefix (owner)"],
+    ["prefix", "", "show the command prefix"],
   ] },
   15: { cat: "Utility", rows: [
     ["stickymessage", "[#channel] <text|off>", "pin a message to the bottom of a channel; it re-posts after new messages"],
@@ -1056,7 +1058,7 @@ const pushSnipe = (map, ch, v) => {
 
 // leveling math
 const {need,cumulative,levelOf,xpOf,xpCooldown,xpTotal,xpWait}=require("./levelling");
-const {policy,assess,assessActivity,configure}=require("./levelling");
+const {policy,assess,assessActivity,configure,channelChain}=require("./levelling");
 const {progression,parseCurve}=require("./level-progression");
 const {desiredChanges,nextRetry}=require("./reward-reconcile");
 const privilegedRole=role=>[P.Administrator,P.ManageGuild,P.ManageRoles,P.ManageChannels,P.ManageWebhooks,P.BanMembers,P.KickMembers,P.ModerateMembers].some(p=>role?.permissions?.has(p));
@@ -1103,10 +1105,11 @@ function levelAnnouncement(g, m, level, total, previous = level - 1) {
   const mention=`<@${m.author.id}>`;
   const values = { user: mention, username, level, xp: total, server: m.guild.name,
     "user.mention":mention, "user.username":username, "user.name":username, "user.id":m.author.id,
-    "user.level":level, "user.previous_level":previous, "user.next_level":level+1,
+    "user.level":level, "user.previous_level":previous, "level.previous":previous, "user.next_level":level+1,
+    "server.name":m.guild.name,
     "user.xp":Math.min(need(level)-1,Math.max(0,total-cumulative(level))),
     "user.required_xp":need(level) };
-  return g.levelMessage.replace(/\{([a-z._]+)\}/g, (token,key) => Object.hasOwn(values,key) ? values[key] : token);
+  return g.levelMessage.replace(/\{([a-z._]+)\}/gi, (token,key) => Object.hasOwn(values,key.toLowerCase()) ? values[key.toLowerCase()] : token);
 }
 // leaderboard / rank order: only members still in the server with xp
 const rosterRequests = new WeakMap();
@@ -2087,7 +2090,7 @@ def(["leveling", "levelling"], P.ManageGuild, async (m, a, p) => {
     const progress = total === null ? null : levelOf(total);
     const settings = policy(g);
     const roles = target.roles?.cache ?? (target.id === m.author.id ? m.member?.roles?.cache : null);
-    const channelIds = [m.channel?.id, m.channel?.parentId];
+    const channelIds = channelChain(m.channel);
     const excluded = channelIds.some(id => settings.channels.includes(id)) ||
       (settings.allowChannels.length > 0 && !channelIds.some(id => settings.allowChannels.includes(id)));
     const roleExcluded = settings.roles.some(id => roles?.has(id));
@@ -2268,8 +2271,9 @@ def("lbread", P.ManageGuild, async (m, a, p) => {
       (!roles && !exporting && a.length > (["preview", "apply"].includes(mode) ? 2 : 1))) return usage(m, p, U);
   const g = G(m.guild.id);
   let parsed, fromImage = false;
+  let fileCurve;
   if (!roles && !exporting) {
-    const ownAttachment = !arg && m.attachments.some((file) => /\.txt$/i.test(file.name || "") || isImg(file));
+    const ownAttachment = !arg && m.attachments.some((file) => /\.(txt|csv|json)$/i.test(file.name || "") || isImg(file));
     const source = ownAttachment ? m : await leaderboardSource(m, arg);
     if (!source) return err(m, "reply to a text leaderboard or give its message link. Format: <@user> | total XP 450");
     const texts = xpSourceTexts(source);
@@ -2277,9 +2281,19 @@ def("lbread", P.ManageGuild, async (m, a, p) => {
       try { texts.push((await discordAttachment(file.url, 256 * 1024)).toString("utf8")); }
       catch (e) { return err(m, `couldn't read the text attachment: ${e.message}`); }
     }
-    parsed = parseXpRows(texts);
+    const files=[...source.attachments.values()].filter(f=>/\.(csv|json)$/i.test(f.name || ""));
+    if (files.length > 1) return err(m,"attach one CSV or JSON export at a time");
+    if (files.length) {
+      try {
+        const input=await discordAttachment(files[0].url,2*1024*1024);
+        fileCurve=JSON.stringify(g.xpCurve ?? null);
+        parsed=require("./level-import-file").parseLevelFile(input.toString("utf8"),files[0].name,progression(g).cumulative);
+      } catch {
+        return err(m,"invalid CSV or JSON export; include a Discord user ID and XP or level");
+      }
+    } else parsed = parseXpRows(texts);
     const images = msgImages(source, 3);
-    if (!parsed.rows.length && images.length) {
+    if (!files.length && !parsed.rows.length && images.length) {
       if (apply) return err(m, "review the screenshot first, then upload the checked .txt export with lbread apply");
       typing(m);
       let worker;
@@ -2312,6 +2326,7 @@ def("lbread", P.ManageGuild, async (m, a, p) => {
     return say(m,"Sent the XP roster privately.");
   }
   const xpCurve = JSON.stringify(g.xpCurve ?? null);
+  if (fileCurve !== undefined && fileCurve !== xpCurve) return err(m,"XP curve changed; run the import again");
   const rows = new Map(), conflicts = new Set(), skipped = parsed?.invalid.map(() => "invalid format") || [];
   if (roles) {
     for (const mem of members.values()) {
@@ -2321,7 +2336,7 @@ def("lbread", P.ManageGuild, async (m, a, p) => {
     }
   } else {
     for (const r of parsed.rows) {
-      const mem = xpMember(members, r.name), total = xpFromRow(r,g);
+      const mem = xpMember(members, r.name), total = fileCurve === undefined ? xpFromRow(r,g) : r.total;
       if (!mem || mem.user.bot || total === null) { skipped.push(r.name); continue; }
       const previous = rows.get(mem.id);
       const estimated = r.total === undefined && r.progress === undefined;
@@ -3290,15 +3305,7 @@ def("reload", P.Administrator, async (m) => {
   } catch (e) { console.error("[reload]", e.code || e.name); return err(m, "couldn't read the saved configuration"); }
 });
 
-def("prefix", null, async (m, a, p) => {
-  const g = G(m.guild.id);
-  if (!a[0]) return say(m, `this server's prefix is \`${g.prefix}\``);
-  if (!hasMemberPermission(m, P.ManageGuild)) return say(m, "missing permissions");
-  if (a[0].toLowerCase() === "reset") g.prefix = ",";
-  else if (a[0].length > 5) return say(m, "prefix too long (max 5)");
-  else g.prefix = a[0];
-  save(); say(m, `prefix updated to \`${g.prefix}\`. @mentioning me still works too.`);
-});
+def("prefix", null, async m => say(m, `this server's prefix is \`${COMMAND_PREFIX}\``));
 def("stickymessage", P.ManageMessages, async (m, a, p) => {
   const g = G(m.guild.id);
   const selected = getChannel(m, a[0]), ch = selected || m.channel;
@@ -3329,7 +3336,7 @@ def("synccategory", P.ManageChannels, async (m) => {
 // ---------------------------------------------------------------------
 //  Events
 // ---------------------------------------------------------------------
-const levelSlash=require("./level-slash");
+const {removeSlashCommands}=require("./prefix-commands");
 const rosterReady=new Set(), rosterVersion=new Map(), rosterRuns=new Set();
 async function refreshRoster(guild){
   if(draining || !postgres || rosterRuns.has(guild.id))return;
@@ -3404,7 +3411,7 @@ const rewardTick=()=>Promise.allSettled([...client.guilds.cache.values()].filter
 client.on("roleUpdate",(_,role)=>{if(role.guild)reconcileRewards(role.guild).catch(()=>{});});
 client.on("roleDelete",role=>{if(role.guild)reconcileRewards(role.guild).catch(()=>{});});
 client.once(Events.ClientReady, () => {
-  levelSlash.register(client.application.commands).catch(e=>console.error("[slash registration]",e.code||e.name));
+  void removeSlashCommands(client,e=>console.error("[slash cleanup]",e.code||e.name));
   console.log(`logged in as ${client.user.tag}`);
   const tick = () => runAutoBoosters().catch((e) => console.error("[booster autosweep]", e.code || e.name));
   const rosterTick=async()=>{for(const g of client.guilds.cache.values())await refreshRoster(g);};
@@ -3555,15 +3562,11 @@ client.on("messageCreate", async (m) => {
       .catch((e) => { console.error("[db command]", e.code || e.name); return say(m, "Couldn't complete that database operation."); });
     return;
   }
-  const prefix = db.guilds[m.guild.id]?.prefix ?? ",";
+  const prefix = COMMAND_PREFIX;
   // if the command message was deleted before we answer, still post the answer in the channel
   const _reply = m.reply.bind(m);
   m.reply = (p) => _reply(p).catch((e) => (e.code === 10008 ? m.channel.send(p) : Promise.reject(e)));
 
-  { // "@bot command" works like the prefix
-    const mm = /^<@!?(\d+)>\s+(\S+)([\s\S]*)$/.exec(m.content);
-    if (mm && mm[1] === client.user?.id && cmds.has(mm[2].toLowerCase())) m.content = prefix + mm[2] + mm[3];
-  }
   const isCmd = m.content.startsWith(prefix);
   const cmdName = isCmd ? m.content.slice(prefix.length).trim().split(/\s+/)[0]?.toLowerCase() : null;
 
@@ -3708,7 +3711,7 @@ client.on("messageReactionRemove", (r, u) => {
 const pendingSafety = new Set(), settledSafety = new Set();
 client.on("interactionCreate", async (i) => {
   try {
-    if(await levelSlash.dispatch(i,cmds,isBotOwner,db.guilds[i.guildId]?.prefix||","))return;
+    if (i.isChatInputCommand?.()) return;
     // an old menu (e.g. the bot restarted meanwhile) is switched off; a used one stays alive 5 more minutes
     if ((i.isButton() || i.isStringSelectMenu()) && /^(help|lb|ms):/.test(i.customId) && i.customId !== "help:noop") {
       const last = i.message.editedTimestamp || i.message.createdTimestamp;

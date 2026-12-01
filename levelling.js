@@ -17,6 +17,8 @@ const defaults = {
   forums: true,
   voiceText: true,
   boosters: "legacy",
+  bonuses: {},
+  adoptRoles: false,
   maxLevel: 0,
   reaction: { mode: "off", min: 15, max: 25, seconds: 300 },
   voice: { mode: "off", min: 15, max: 25, seconds: 180, members: 2, antiAfk: true },
@@ -27,31 +29,38 @@ function policy(g) {
     reaction: { ...defaults.reaction, ...config?.reaction },
     voice: { ...defaults.voice, ...config?.voice } };
 }
+const channelChain = channel => [...new Set([channel?.id,channel?.parentId,channel?.parent?.parentId].filter(Boolean))];
 function permitted(m, cfg) {
   const roles = m.member?.roles?.cache;
-  const channels = [m.channel.id, m.channel.parentId].filter(Boolean);
+  const channels = channelChain(m.channel);
   return !m.author.bot && !m.system && !m.webhookId &&
     (!cfg.roles.length || (roles && !cfg.roles.some(id => roles.has(id)))) &&
     !channels.some(id => cfg.channels.includes(id)) &&
     (!cfg.allowChannels.length || channels.some(id => cfg.allowChannels.includes(id)));
 }
-function amountFor(m, cfg, min, max, words) {
+function amountFor(m, cfg, min, max, words, now) {
   const roles = m.member?.roles?.cache;
-  const channels = [m.channel.id, m.channel.parentId].filter(Boolean);
+  const channels = channelChain(m.channel);
   const weights = Object.entries(cfg.role).filter(([id]) => roles?.has(id)).map(([, n]) => n);
-  const channel = (cfg.channel[channels[0]] ?? cfg.channel[channels[1]]) ?? 1;
+  const channel = channels.map(id=>cfg.channel[id]).find(value=>value !== undefined) ?? 1;
   const boost = m.member?.premiumSince ? cfg.boost : 1;
-  const factors = [...weights, channel, boost];
+  const keys = ["global", "user:"+m.author.id, ...channels.map(id=>"channel:"+id)];
+  for (const id of roles?.keys() ?? []) keys.push("role:"+id);
+  const bonuses = keys.flatMap(key=>{
+    const bonus=cfg.bonuses[key];
+    return bonus && (bonus.until == null || now < bonus.until) ? [bonus.factor] : [];
+  });
+  const factors = [...weights, channel, boost, ...bonuses];
   const factor = cfg.boosters === "highest" ? Math.max(...factors)
     : cfg.boosters === "stack" ? 1 + factors.reduce((sum, n) => sum + (n - 1), 0)
-    : (weights.length ? Math.max(...weights) : 1) * channel * boost;
+    : (weights.length ? Math.max(...weights) : 1) * channel * boost * bonuses.reduce((product,n)=>product*n,1);
   const base = words === undefined ? min + Math.floor(Math.random() * (max - min + 1)) : max * words;
   return Math.max(1, Math.round(base * factor));
 }
-function assessActivity(m, cfg, source) {
+function assessActivity(m, cfg, source, now = Date.now()) {
   if (!permitted(m, cfg) || cfg[source].mode === "off") return null;
   const {min,max} = cfg[source];
-  return { amount: amountFor(m, cfg, min, max), accepted() {} };
+  return { amount: amountFor(m, cfg, min, max, undefined, now), accepted() {} };
 }
 function assess(m, cfg, now = Date.now()) {
   if (!cfg.messages || !permitted(m, cfg)) return null;
@@ -83,7 +92,7 @@ function assess(m, cfg, now = Date.now()) {
   if (fingerprint && old?.fingerprint === fingerprint && now - old.at < cfg.duplicate * 1000)
     return null;
   return {
-    amount: amountFor(m, cfg, cfg.min, cfg.max, words),
+    amount: amountFor(m, cfg, cfg.min, cfg.max, words, now),
     accepted() {
       if (!fingerprint) return;
       hashes.delete(key);
@@ -92,7 +101,7 @@ function assess(m, cfg, now = Date.now()) {
     },
   };
 }
-function configure(current, args) {
+function configure(current, args, now = Date.now()) {
   const cfg = structuredClone(current),
     [what, ...v] = args;
   const int = (x, min, max) =>
@@ -139,6 +148,23 @@ function configure(current, args) {
     factor(v[2])
   )
     cfg[v[0]][id(v[1])] = +v[2];
+  else if (what === "adoptroles" && v.length === 1 && ["on","off"].includes(v[0]))
+    cfg.adoptRoles = v[0] === "on";
+  else if (what === "bonus") {
+    const [scope,...args] = v;
+    if (!["global","user","role","channel"].includes(scope)) return null;
+    const target=scope === "global" ? null : id(args.shift());
+    const [multiplier,minutes] = args;
+    if ((scope !== "global" && !target) || args.length > 2) return null;
+    const key=scope === "global" ? scope : scope+":"+target;
+    if (multiplier === "off" && minutes === undefined) delete cfg.bonuses[key];
+    else {
+      if (!factor(multiplier) || (minutes !== undefined && !int(minutes,1,525600))) return null;
+      for (const [k,b] of Object.entries(cfg.bonuses)) if (b.until != null && b.until<=now) delete cfg.bonuses[k];
+      if (!Object.hasOwn(cfg.bonuses,key) && Object.keys(cfg.bonuses).length>=100) return null;
+      cfg.bonuses[key]={factor:+multiplier,until:minutes === undefined ? null : now + +minutes*60000};
+    }
+  }
   else if (what === "mode" && v.length === 1 && ["random","perword"].includes(v[0]))
     cfg.mode = v[0];
   else if (what === "maxlevel" && v.length === 1 && int(v[0], 0, 10000))
@@ -164,7 +190,7 @@ function configure(current, args) {
   else return null;
   return cfg;
 }
-module.exports = { policy, assess, assessActivity, configure };
+module.exports = { policy, assess, assessActivity, configure, channelChain };
 
 const need = (l) => 5 * l * l + 50 * l + 100;
 function cumulative(l) {
