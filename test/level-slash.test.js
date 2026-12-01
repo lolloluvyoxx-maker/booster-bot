@@ -4,7 +4,7 @@ const { dispatch, commands } = require("../level-slash");
 test("slash levelling defers once and uses the same config handler and permission gate", async () => {
   assert.deepEqual(
     commands.map((c) => c.toJSON().name),
-    ["rank", "leaderboard", "levelling"],
+    ["rank", "level", "leaderboard", "levelling"],
   );
   const args = [],
     events = [];

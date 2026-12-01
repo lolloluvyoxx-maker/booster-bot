@@ -814,6 +814,33 @@ test("a level-up remains announced when an import replaces its record while role
   } finally {release();await retry;}
 });
 
+test("live XP applies the selected curve and level cap while a populated server keeps its curve", async () => {
+  const f=fixture(), dest="100000000000000067", messages=[];
+  await f.run("levelling","config","curve","linear");
+  await f.run("levelling","config","maxlevel","1");
+  await f.run("levelling","config","range","500","500");
+  f.cfg.leveling=true;
+  f.cfg.levelChannel=dest;
+  f.cfg.levelMessage="{user.mention} reached {user.level} from {user.previous_level} ({user.xp}/{user.required_xp})";
+  f.guild.channels.cache.set(dest,{isSendable:()=>true,send:async p=>messages.push(p.content)});
+  const chat=client.listeners("messageCreate")[0];
+  await chat({...f.msg,content:"a normal message"});
+  assert.equal(f.cfg.xp[ALEX].total,175);
+  assert.deepEqual(messages,[`<@${ALEX}> reached 1 from 0 (0/275)`]);
+  await f.run("levelling","config","curve","constant");
+  assert.equal(f.cfg.xpCurve.name,"linear");
+  const original=fixture();
+  original.cfg.xp[ALEX]={total:100,last:0};
+  await original.run("levelling","config","arcane");
+  assert.equal(original.cfg.xpCurve,undefined);
+  assert.equal(original.cfg.xp[ALEX].total,100);
+  assert.equal(original.cfg.xpPolicy.duplicate,0);
+  f.cfg.xp[ALEX].last=0;
+  await chat({...f.msg,content:"a second eligible message"});
+  assert.equal(f.cfg.xp[ALEX].total,175);
+  assert.equal(messages.length,1);
+});
+
 test("20 members each get every crossed level in the configured channel, with no fallback on failure", async t => {
   const {deliverLevelAnnouncements}=require("../index");
   const f=fixture(), dest="100000000000000050", posted=[], fallback=[];

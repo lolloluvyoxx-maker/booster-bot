@@ -149,7 +149,35 @@ Existing installations continue periodic role reconciliation until explicitly op
 - Slash equivalents: `/rank`, `/leaderboard`, `/levelling status|config|doctor`. Install with the bot and `applications.commands` scopes. Configuration, history and undo require **Manage Server** or the configured bot owner. Use `,levelling history @member` for the latest ten XP changes and `,levelling undo @member` to reverse the most recent outstanding manual delta while preserving intervening chat XP.
 - `,lbread apply` and `,levelling sync` never reduce existing XP. `,lbread export` sends the roster CSV by DM; open DMs before running it.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:18f98076061f4b8a964c2f72ad9c5d2cabe6e4f36a253d8561b68686b47a5d6a -->
+
+### Arcane-style leveling options
+
+Use `,levelling config arcane` to use linear progression on a server that has no XP and no selected curve. The preset also defaults duplicate filtering to off and chooses the highest XP booster; it preserves explicitly configured settings. A server with existing XP keeps its current curve, total XP and levels. Its members retain their rewards. All options work with the existing comma commands.
+
+| Command | Behavior |
+| --- | --- |
+| `,levelling config curve linear\|exponential\|constant [multiplier]` | Select a documented Arcane curve before XP exists. The multiplier is 0.01–10. Fractional costs are rounded per level. The legacy curve is available as `legacy` at multiplier 1. |
+| `,levelling config mode random\|perword` | Random XP between the configured limits, or the configured maximum per qualifying word. A word needs at least three alphanumeric characters; non-alphanumeric characters cannot make up half or more of the message. |
+| `,levelling config maxlevel <0–10000>` | Cap organic awards at that level; 0 disables the level cap. No existing XP is lowered. A single organic award crosses at most 100 levels for delivery safety. |
+| `,levelling config messages\|threads\|forums\|voicetext on\|off` | Enable or disable message XP for these surfaces. |
+| `,levelling config allow <channel> on\|off` | Limit XP to the listed channels (and their threads). An empty list allows all; exclusions take precedence. |
+| `,levelling config boosters highest\|stack\|legacy` | Use the highest multiplier, add percentage bonuses, or keep the original multiplicative behavior. |
+| `,levelling config reaction off\|add\|receive\|both` | Opt into reaction XP. Adding and receiving reactions share the same cooldown for each member. |
+| `,levelling config voice on\|off` | Opt into voice XP. Only unmuted, undeafened members count toward the quorum. Use `config voice members <1–99>` and `config voice antiafk on\|off`. The local anti-AFK rule reduces awards after three hours of continuous eligibility. |
+| `,levelling config voice\|reaction <min> <max> <seconds>` | Set a source's award range and cooldown separately from chat. Defaults: 3 minutes for voice, 5 minutes for reactions. |
+| `,levelchannel #levels\|here\|off` | Choose where announcements go or pause them. Already pending announcements are retained when paused. |
+| `,level` or `/level` | Alias for the existing rank command. |
+
+The announcement template accepts the existing tags and Arcane-style user tags: `{user.mention}`, `{user.name}`, `{user.username}`, `{user.id}`, `{user.level}`, `{user.previous_level}`, `{user.next_level}`, `{user.xp}` (progress within the announced level) and `{user.required_xp}` (cost to advance from that level). One announcement is queued for each level crossed when a dedicated channel is configured.
+
+Reference: [Arcane leveling settings](https://docs.arcane.bot/plugins/leveling/setup/xp-options). The bot's management interface is Discord commands. Arcane's dashboard, vote bonuses, hosted leaderboards, and premium template directives are not included.
+
 ### Upgrade and rollback on Railway
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 1. Run `,db export` and retain the private backup. **Stop all old bot replicas before the first migration**: previous versions do not take the advisory lock. Set `DATABASE_URL` on the bot service; use one replica with a direct/session PostgreSQL connection. Transaction-pooling proxies cannot hold a session lease. Use `CONFIG_PATH` if seeding an empty database from a file.
 2. Start the updated bot. In one transaction it snapshots the old JSON in `xx_pre_rows_backup` and imports XP and Booster state. Subsequent starts hydrate from normalized rows; they do not reseed or reimport the snapshot. Invalid XP aborts migration. Keep the database user able to create tables, functions, triggers and indexes in its dedicated schema. A second bot cannot start while the lease is held.

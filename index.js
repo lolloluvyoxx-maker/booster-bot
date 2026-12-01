@@ -880,7 +880,7 @@ async function lbPayload(guild, client, page, ownerId, all = null) {
   page = Math.min(Math.max(page || 1, 1), pages);
   const blocks = await Promise.all((result ? all : all.slice((page - 1) * 10, page * 10)).map(async ([id, u], i) => {
     const usr = await client.users.fetch(id).catch(() => null);
-    return { lb: { rank: (page - 1) * 10 + i + 1, name: usr?.username ?? "unknown user", level: levelOf(u.total).level, xp: u.total,
+    return { lb: { rank: (page - 1) * 10 + i + 1, name: usr?.username ?? "unknown user", level: progression(g).levelOf(u.total).level, xp: u.total,
       avatar: usr ? usr.displayAvatarURL({ extension: "png", size: 128 }) : null } };
   }));
   const buf = await renderCard({ eyebrow: "Leaderboard • top members", title: guild.name, counter: [page, pages], blocks,
@@ -1056,7 +1056,8 @@ const pushSnipe = (map, ch, v) => {
 
 // leveling math
 const {need,cumulative,levelOf,xpOf,xpCooldown,xpTotal,xpWait}=require("./levelling");
-const {policy,assess,configure}=require("./levelling");
+const {policy,assess,assessActivity,configure}=require("./levelling");
+const {progression,parseCurve}=require("./level-progression");
 const {desiredChanges,nextRetry}=require("./reward-reconcile");
 const privilegedRole=role=>[P.Administrator,P.ManageGuild,P.ManageRoles,P.ManageChannels,P.ManageWebhooks,P.BanMembers,P.KickMembers,P.ModerateMembers].some(p=>role?.permissions?.has(p));
 async function applyRewards(member, g, level, remove = false, above = 0) {
@@ -1096,9 +1097,16 @@ async function reconcileManualRewards(member, g, xp, level) {
   return failed;
 }
 
-function levelAnnouncement(g, m, level, total) {
-  const values = { user: `<@${m.author.id}>`, username: m.author.username, level, xp: total, server: m.guild.name };
-  return g.levelMessage.replace(/\{(user|username|level|xp|server)\}/g, (_, key) => values[key]);
+function levelAnnouncement(g, m, level, total, previous = level - 1) {
+  const {need,cumulative}=progression(g);
+  const username=m.author.username;
+  const mention=`<@${m.author.id}>`;
+  const values = { user: mention, username, level, xp: total, server: m.guild.name,
+    "user.mention":mention, "user.username":username, "user.name":username, "user.id":m.author.id,
+    "user.level":level, "user.previous_level":previous, "user.next_level":level+1,
+    "user.xp":Math.min(need(level)-1,Math.max(0,total-cumulative(level))),
+    "user.required_xp":need(level) };
+  return g.levelMessage.replace(/\{([a-z._]+)\}/g, (token,key) => Object.hasOwn(values,key) ? values[key] : token);
 }
 // leaderboard / rank order: only members still in the server with xp
 const rosterRequests = new WeakMap();
@@ -1900,6 +1908,7 @@ async function runLevelSync(m, p, preview, source) {
       allowedMentions: { parse: [], repliedUser: false },
     }).catch(() => null);
     let result, history, lastUpdate = Date.now();
+    const curve = JSON.stringify(G(id).xpCurve ?? null);
     const signal = source ? controller.signal : AbortSignal.any([controller.signal, AbortSignal.timeout(180_000)]);
     const request = (route, query) => m.client.rest.get(route, { query: new URLSearchParams(query), signal });
     const exampleLinks = () => history?.invalidMessages.map((messageId) =>
@@ -1923,7 +1932,7 @@ async function runLevelSync(m, p, preview, source) {
         }
       }
       result = await syncLevelRoles({
-        guild: m.guild, getState: () => G(id), cumulative, preview, history, signal,
+        guild: m.guild, getState: () => G(id), cumulative: progression(G(id)).cumulative, preview, history, signal,
         listPage: (query) => request(Routes.guildMembers(id), query),
         commit: (state, next) => {
           if (source && (!hasMemberPermission(m, P.ManageGuild) || !m.guild.channels.cache.has(source.channel.id) || !canReadLevelHistory(m, source.channel))) {
@@ -1932,6 +1941,7 @@ async function runLevelSync(m, p, preview, source) {
           job.cancellable = false;
           const changes=Object.entries(next).filter(([uid,row])=>row!==state.xp[uid]);
           return withXpGuild(id, () => {
+            if (curve !== JSON.stringify(state.xpCurve ?? null)) throw new LevelSyncError("XP curve changed during the scan; run sync again.");
             const merged={...state.xp};
             for(const [uid,row] of changes){const live=merged[uid]; merged[uid]={...row,...live,total:Math.max(row.total,live?.total??0),syncedRewardLevel:Math.max(row.syncedRewardLevel??0,live?.syncedRewardLevel??0)};}
             return commitXp(id,state,merged,{source:"sync",actor:m.author.id});
@@ -1999,7 +2009,7 @@ def(["leveling", "levelling"], P.ManageGuild, async (m, a, p) => {
         return {updated,total};
       });
       if(result.error)return info(m,result.error);
-      await reconcileManualRewards(mem,g,result.updated,levelOf(result.total).level);
+      await reconcileManualRewards(mem,g,result.updated,progression(g).levelOf(result.total).level);
       return ok(m,"Reversed manual change; total XP: "+result.total);
     });
   }
@@ -2008,8 +2018,36 @@ def(["leveling", "levelling"], P.ManageGuild, async (m, a, p) => {
     g.purgeDays=Number(a[1]);save();return ok(m,"Confirmed former members: purge after "+g.purgeDays+" days (0 = retain)");
   }
   if(v==="config"){
-    if(a.length===1)return say(m,JSON.stringify(policy(g)));
-    const next=configure(policy(g),a.slice(1));if(!next)return usage(m,p,"levelling config range|min (length)|duplicate|exclude|multiplier — see README");
+    if(a.length===1)return say(m,JSON.stringify({curve:g.xpCurve ?? {name:"legacy",percent:100},...policy(g)}));
+    if (a[1] === "arcane" && a.length === 2) {
+      return withXpGuild(m.guild.id,async()=>{
+        const beforePolicy=g.xpPolicy,beforeCurve=g.xpCurve;
+        const hasXP=Object.values(g.xp).some(row=>xpTotal(row?.total)!==0);
+        if (!hasXP && !g.xpCurve) g.xpCurve=parseCurve("linear");
+        g.xpPolicy={duplicate:0,boosters:"highest",...g.xpPolicy};
+        save();
+        try { await durable(); }
+        catch (e) { g.xpPolicy=beforePolicy;g.xpCurve=beforeCurve;save();throw e; }
+        return ok(m,hasXP ? "Arcane-style XP defaults enabled. The existing XP curve and progress were retained."
+          : `Arcane-style XP defaults enabled. XP curve: ${g.xpCurve.name}.`);
+      });
+    }
+    if (a[1] === "curve") {
+      const curve = parseCurve(a[2],a[3]);
+      if (!curve || a.length > 4) return usage(m,p,"levelling config curve <linear|exponential|constant|legacy> [multiplier]");
+      return withXpGuild(m.guild.id,async()=>{
+        if (curve.name === (g.xpCurve?.name ?? "legacy") && curve.percent === (g.xpCurve?.percent ?? 100))
+          return info(m,"That XP curve is already selected.");
+        if (Object.values(g.xp).some(row => xpTotal(row?.total) !== 0))
+          return err(m,"This server already has XP. Changing the curve would change existing progress.");
+        const previous=g.xpCurve;
+        g.xpCurve=curve;save();
+        try { await durable(); }
+        catch (e) { g.xpCurve=previous;save();throw e; }
+        return ok(m,`XP curve: ${curve.name} × ${curve.percent/100}`);
+      });
+    }
+    const next=configure(policy(g),a.slice(1));if(!next)return usage(m,p,"levelling config <setting> — see README");
     g.xpPolicy=next;save();await durable();return ok(m,"XP configuration saved");
   }
   if(v==="doctor")return say(m,["Storage: "+(postgres?"PostgreSQL":"local file"),"XP enabled: "+g.leveling,
@@ -2045,10 +2083,13 @@ def(["leveling", "levelling"], P.ManageGuild, async (m, a, p) => {
     if (!target) return err(m, "couldn't find that member");
     const current = g.xp[target.id];
     const total = current ? xpTotal(current.total) : 0;
+    const {levelOf,need}=progression(g);
     const progress = total === null ? null : levelOf(total);
     const settings = policy(g);
     const roles = target.roles?.cache ?? (target.id === m.author.id ? m.member?.roles?.cache : null);
-    const excluded = [m.channel?.id, m.channel?.parentId].some(id => settings.channels.includes(id));
+    const channelIds = [m.channel?.id, m.channel?.parentId];
+    const excluded = channelIds.some(id => settings.channels.includes(id)) ||
+      (settings.allowChannels.length > 0 && !channelIds.some(id => settings.allowChannels.includes(id)));
     const roleExcluded = settings.roles.some(id => roles?.has(id));
     const stats = progress ? `**${total} XP** • level **${progress.level}** • ${need(progress.level) - progress.into} XP to level ${progress.level + 1}`
       : "the stored XP value is invalid";
@@ -2058,6 +2099,8 @@ def(["leveling", "levelling"], P.ManageGuild, async (m, a, p) => {
       `<@${target.id}>: ${stats}.`,
       `Last XP: ${current?.last > 0 ? `<t:${Math.floor(current.last / 1000)}:R>` : "no chat award recorded"}.`,
       !g.leveling ? `Use \`${p}levelling on\` to start earning XP.`
+        : !settings.messages ? "Chat XP is disabled."
+        : settings.maxLevel && progress?.level >= settings.maxLevel ? "Maximum organic level reached."
         : excluded ? "This channel is excluded from XP."
         : roleExcluded ? "This member has a role excluded from XP."
         : wait ? `Next XP in **${wait}s**.` : "Ready to earn XP on the next eligible message.",
@@ -2077,12 +2120,14 @@ def(["leveling", "levelling"], P.ManageGuild, async (m, a, p) => {
 });
 def("levelchannel", P.ManageGuild, async (m, a, p) => {
   const g = G(m.guild.id);
-  if ((a[0] || "").toLowerCase() === "here") { g.levelChannel = null; save(); return ok(m, "level-ups will be sent in the channel where the member levels up"); }
+  const mode=a[0]?.toLowerCase();
+  if (mode === "off") { g.levelAnnouncements=false;save();return ok(m,"level-up announcements disabled"); }
+  if (mode === "here") { g.levelAnnouncements=true;g.levelChannel=null;save();return ok(m,"level-ups will be sent in the channel where the member levels up"); }
   const ch = getChannel(m, a[0]);
-  if (!ch) return usage(m, p, "levelchannel <#channel | here>");
+  if (!ch) return usage(m, p, "levelchannel <#channel | here | off>");
   const bad = joinChannelError(m, ch);
   if (bad) return err(m, bad);
-  g.levelChannel = ch.id; save();
+  g.levelChannel = ch.id; g.levelAnnouncements=true; save();
   levelAnnouncementRetry.delete(m.guild.id);
   void deliverLevelAnnouncements(m.guild);
   ok(m, `level-up messages will now be sent in ${ch}.`);
@@ -2093,9 +2138,8 @@ def("levelmessage", P.ManageGuild, async (m, a) => {
   g.levelMessage = a[0].toLowerCase() === "reset" ? DEFAULTS().levelMessage : a.join(" ");
   save();
   const u = g.xp[m.author.id] || { total: 0 };
-  const preview = g.levelMessage
-    .replaceAll("{user}", `${m.author}`).replaceAll("{username}", m.author.username)
-    .replaceAll("{level}", `${levelOf(u.total).level + 1}`).replaceAll("{xp}", `${u.total}`).replaceAll("{server}", m.guild.name);
+  const {levelOf,cumulative}=progression(g), level=levelOf(xpTotal(u.total)??0).level+1;
+  const preview = levelAnnouncement(g,m,level,cumulative(level));
   say(m, `level-up message set: preview:\n${preview.split("\n").map((l) => "> " + l).join("\n")}`);
 });
 def("levelreward", P.ManageGuild, async (m, a, p) => {
@@ -2126,7 +2170,7 @@ def("levelreward", P.ManageGuild, async (m, a, p) => {
     g.levelRewards[lvl] = role.id; save();
     let n = 0;
     for (const [uid, u] of Object.entries(g.xp)) {
-      if (levelOf(xpTotal(u.total)).level < lvl) continue;
+      if (progression(g).levelOf(xpTotal(u.total)).level < lvl) continue;
       const mm = await m.guild.members.fetch(uid).catch(() => null);
       if (mm && !mm.roles.cache.has(role.id) && (await mm.roles.add(role).then(() => true).catch(() => false))) n++;
     }
@@ -2141,11 +2185,12 @@ def("levelreward", P.ManageGuild, async (m, a, p) => {
   if (!rewards.length) return say(m, `no level rewards set — add one with \`${p}levelreward add <level> <@role>\``);
   return say(m, rewards.map(([l, r]) => `level **${l}** → ${roleLabel(m, r)}`).join("\n"));
 });
-def("rank", null, async (m, a) => {
+def(["rank","level"], null, async (m, a) => {
   const mem = a[0] ? await getMember(m, a.join(" ")) : m.member;
   const user = a[0] ? mem?.user : m.author;
   if (!user || user.bot) return err(m, "choose a human member of this server");
-  const total = xpTotal(G(m.guild.id).xp[user.id]?.total) ?? 0;
+  const g=G(m.guild.id), {levelOf,need}=progression(g);
+  const total = xpTotal(g.xp[user.id]?.total) ?? 0;
   const { level, into } = levelOf(total), next = need(level);
   const ranking = !postgres && total > 0 ? await rankingOf(m.guild, true) : [];
   const rank = postgres ? (rosterReady.has(m.guild.id) ? await rankCache("rank:"+m.guild.id+":"+user.id,()=>postgres.rank(m.guild.id,user.id)) : null) : ranking === null ? null : ranking.findIndex(([id]) => id === user.id) + 1;
@@ -2182,7 +2227,8 @@ function xpMember(members, key) {
   return matches.size === 1 ? matches.first() : null;
 }
 
-function xpFromRow(row) {
+function xpFromRow(row,g) {
+  const {levelOf,need,cumulative}=progression(g);
   if (row.total !== undefined) {
     return row.total > 1_000_000_000_000 || (row.level !== undefined && levelOf(row.total).level !== row.level) ? null : row.total;
   }
@@ -2207,7 +2253,7 @@ function xpExport(members, g) {
     if (mem.user.bot) continue;
     const { level, role } = currentLevelRole(mem, g) || {};
     const total = g.xp[mem.id]?.total;
-    rows.push([mem.id, mem.displayName, total, total == null ? "" : levelOf(total).level, role?.name, level]);
+    rows.push([mem.id, mem.displayName, total, total == null ? "" : progression(g).levelOf(total).level, role?.name, level]);
   }
   return rows.map((row) => row.map(escape).join(",")).join("\r\n") + "\r\n";
 }
@@ -2265,16 +2311,17 @@ def("lbread", P.ManageGuild, async (m, a, p) => {
     catch{return err(m,"could not send the CSV; enable DMs and retry");}
     return say(m,"Sent the XP roster privately.");
   }
+  const xpCurve = JSON.stringify(g.xpCurve ?? null);
   const rows = new Map(), conflicts = new Set(), skipped = parsed?.invalid.map(() => "invalid format") || [];
   if (roles) {
     for (const mem of members.values()) {
       if (mem.user.bot || Object.hasOwn(g.xp, mem.id)) continue;
       const held = currentLevelRole(mem, g);
-      if (held) rows.set(mem.id, { mem, total: cumulative(held.level), held, estimated: true });
+      if (held) rows.set(mem.id, { mem, total: progression(g).cumulative(held.level), held, estimated: true });
     }
   } else {
     for (const r of parsed.rows) {
-      const mem = xpMember(members, r.name), total = xpFromRow(r);
+      const mem = xpMember(members, r.name), total = xpFromRow(r,g);
       if (!mem || mem.user.bot || total === null) { skipped.push(r.name); continue; }
       const previous = rows.get(mem.id);
       const estimated = r.total === undefined && r.progress === undefined;
@@ -2289,6 +2336,7 @@ def("lbread", P.ManageGuild, async (m, a, p) => {
   if (!rows.size) return info(m, skipped.length ? `no XP to import; ${skipped.length} invalid, ambiguous, or conflicting rows` : "no members with a level role and missing XP");
   if (apply) {
     const invalid=await withXpGuild(m.guild.id,async()=>{
+      if (xpCurve !== JSON.stringify(g.xpCurve ?? null)) return "curve";
       const next = {...g.xp};
       for (const [id,r] of rows) {
         const old=g.xp[id], total=xpTotal(old?.total ?? 0);
@@ -2302,12 +2350,12 @@ def("lbread", P.ManageGuild, async (m, a, p) => {
       if (rows.size) await commitXp(m.guild.id,g,next,{source:"import",actor:m.author.id});
       return false;
     });
-    if(invalid)return err(m,"invalid stored XP; import cancelled");
+    if(invalid)return err(m,invalid==="curve" ? "XP curve changed; run the import again" : "invalid stored XP; import cancelled");
     if(!rows.size)return info(m,"no XP to import; existing member progress was preserved");
   }
   const entries = [...rows.values()];
   const details = entries.slice(0, 5).map(({ mem, total, held, estimated }) => ({
-    label: mem.displayName, value: `${total.toLocaleString("en-US")} XP${estimated ? " (estimated minimum)" : ""} · level ${levelOf(total).level}${held ? ` · role: ${held.role.name}` : ""}`,
+    label: mem.displayName, value: `${total.toLocaleString("en-US")} XP${estimated ? " (estimated minimum)" : ""} · level ${progression(g).levelOf(total).level}${held ? ` · role: ${held.role.name}` : ""}`,
   }));
   const payload = await card(m, { eyebrow: "XX • Leveling", title: apply ? "Leaderboard updated" : "Leaderboard import",
     badge: apply ? "SAVED" : "PREVIEW", tone: apply ? "good" : "neutral",
@@ -2341,7 +2389,7 @@ def("addxp", P.ManageGuild, async (m, a, p) => {
       return updated;
     });
     if(!result)return err(m,"stored XP is invalid; use setlevel to repair it");
-    const {level,into}=levelOf(result.total);
+    const {level,into}=progression(g).levelOf(result.total);
     const failed=await reconcileManualRewards(mem,g,result,level);
     return ok(m,`${mem} is now **level ${level}** with ${into} xp.${failed ? " Some roles could not be updated; I’ll retry on their next XP gain." : ""}`);
   });
@@ -2354,7 +2402,7 @@ def("setlevel", P.ManageGuild, async (m, a, p) => {
   return withRewardMember(m.guild.id,mem.id,async()=>{
     const g=G(m.guild.id);
     const u=await withXpGuild(m.guild.id,async()=>{
-      const updated={...(g.xp[mem.id]||{total:0,last:0}),total:cumulative(lvl),rewardRetry:"reconcile"};
+      const updated={...(g.xp[mem.id]||{total:0,last:0}),total:progression(g).cumulative(lvl),rewardRetry:"reconcile"};
       await commitXp(m.guild.id,g,{...g.xp,[mem.id]:updated},{source:"setlevel",actor:m.author.id,reason:a.slice(2).join(" ").slice(0,200)||"setlevel"});
       return updated;
     });
@@ -2369,7 +2417,7 @@ def("resetxp", P.ManageGuild, async (m, a, p) => {
     for(const id of ids) await withRewardMember(m.guild.id,id,async()=>{
       const mem=m.guild.members.cache.get(id);if(!mem)return;
       const total=xpTotal(g.xp[id]?.total ?? 0);
-      await applyRewards(mem,g,levelOf(total ?? 0).level,true);
+      await applyRewards(mem,g,progression(g).levelOf(total ?? 0).level,true);
     });
     return ok(m,"reset xp for the whole server");
   }
@@ -2497,6 +2545,7 @@ function xpReadCsv(state) {
   const lines = [["guild_id", "user_id", "total_xp", "level", "progress_xp", "next_level_xp", "last_xp_timestamp_ms"].join(",")];
   for (const [guildId, guild] of Object.entries(state.guilds)) {
     if (!recordObject(guild.xp)) continue;
+    const {levelOf,need}=progression(guild);
     for (const [userId, record] of Object.entries(guild.xp)) {
       const total = xpTotal(record?.total);
       const calculated = total === null ? null : levelOf(total);
@@ -3320,7 +3369,7 @@ async function reconcileRewardMember(guild,id,member,rejoin=false) {
       member ??= guild.members.cache.get(id) || await freshBoostMember(guild,id);
       if(!member || member.user?.bot || g.xp[id]!==xp)return;
       const total=xpTotal(xp.total); if(total===null)return;
-      const {failed}=await applyRewards(member,g,levelOf(total).level,true,rejoin||xp.rewardRetry==="reconcile"?0:xp.syncedRewardLevel||0);
+      const {failed}=await applyRewards(member,g,progression(g).levelOf(total).level,true,rejoin||xp.rewardRetry==="reconcile"?0:xp.syncedRewardLevel||0);
       if(failed)throw new Error("reward unavailable");
       await withXpGuild(guild.id,async()=>{
         if(g.xp[id]===xp && xp.total===total && (xp.rewardRetry||xp.retryAt)){delete xp.rewardRetry;delete xp.retryAt;delete xp.retryCount;save();}
@@ -3363,6 +3412,10 @@ client.once(Events.ClientReady, () => {
   const announce = () => { for (const guild of client.guilds.cache.values()) deliverLevelAnnouncements(guild); };
   announce();
   setInterval(announce,15000).unref();
+  setInterval(() => {
+    if (!draining && !voiceWork) voiceWork=activity.voiceTick(client.guilds.cache.values())
+      .catch(e=>console.error("[voice XP]",e.code||e.name)).finally(()=>{voiceWork=null;});
+  },15000).unref();
   tick(); rewardTick(); setInterval(rewardTick,300000).unref();
   setInterval(tick, BOOSTER_INTERVAL_MS).unref();
 });
@@ -3440,7 +3493,7 @@ async function enforceSafety(m, cfg, mode) {
 
 const levelAnnouncementJobs = new Map(), levelAnnouncementRetry = new Map();
 function deliverLevelAnnouncements(guild) {
-  if (draining || Date.now() < (levelAnnouncementRetry.get(guild.id)||0)) return;
+  if (draining || G(guild.id).levelAnnouncements === false || Date.now() < (levelAnnouncementRetry.get(guild.id)||0)) return;
   if (levelAnnouncementJobs.has(guild.id)) return levelAnnouncementJobs.get(guild.id);
   const work = (async () => {
     levelAnnouncementRetry.delete(guild.id);
@@ -3450,7 +3503,7 @@ function deliverLevelAnnouncements(guild) {
         : (g.pendingLevelAnnouncements || []).filter(entry=>(entry.retryAt||0)<=Date.now()).slice(0,100);
       if (!entries.length) return;
       for (const entry of entries) {
-        if (draining) return;
+        if (draining || g.levelAnnouncements === false) return;
         const id = g.levelChannel || entry.channelId;
         const channel = guild.channels.cache.get(id) || await guild.channels.fetch?.(id);
         if (!channel?.isSendable?.()) throw new Error("Level announcement channel unavailable");
@@ -3489,7 +3542,11 @@ function deliverLevelAnnouncements(guild) {
   return work;
 }
 
-const awardChat=require("./chat-xp")({withXpGuild,withRewardMember,xpWait,xpTotal,levelOf,assess,policy,getPostgres:()=>postgres,queueDb,xpCooldown,save,getDb:()=>db,fileEntry,flushFile,applyRewards,levelAnnouncement,deliverLevelAnnouncements});
+const awardChat=require("./chat-xp")({withXpGuild,withRewardMember,xpWait,xpTotal,assess,assessActivity,policy,getPostgres:()=>postgres,queueDb,xpCooldown,save,getDb:()=>db,fileEntry,flushFile,applyRewards,levelAnnouncement,deliverLevelAnnouncements});
+let voiceWork;
+const activity=require("./level-activity").createActivity({getGuild:G,policy,award:awardChat,stopping:()=>draining});
+client.on("messageReactionAdd", activity.reactionAdd);
+client.on("voiceStateUpdate", activity.voiceUpdate);
 client.on("messageCreate", async (m) => {
   if (m.author.bot) return;
   if (!m.guild) {
@@ -3807,7 +3864,7 @@ if (require.main === module) {
     const timer = setInterval(flush, 5000);
     let stopping = false;
     const inflight = new Set();
-    for(const event of ["messageCreate","guildMemberAdd","guildMemberRemove","guildMemberUpdate","guildMemberAvailable","interactionCreate"]){
+    for(const event of ["messageCreate","guildMemberAdd","guildMemberRemove","guildMemberUpdate","guildMemberAvailable","interactionCreate","messageReactionAdd"]){
       for(const handler of client.listeners(event)){
         client.off(event,handler);
         client.on(event,(...args)=>{
@@ -3821,7 +3878,7 @@ if (require.main === module) {
       if (stopping) return;
       stopping = draining = true;
       clearInterval(timer);
-      await Promise.allSettled([...inflight,...xpJobs.values(),...rewardMemberJobs.values(),...levelAnnouncementJobs.values(),...boostUpdates.values()]);
+      await Promise.allSettled([voiceWork,...inflight,...xpJobs.values(),...rewardMemberJobs.values(),...levelAnnouncementJobs.values(),...boostUpdates.values()]);
       while(boosterJobs.size||rosterRuns.size||rewardRuns.size) await new Promise(r=>setTimeout(r,50));
       await client.destroy();
       await dbTail;

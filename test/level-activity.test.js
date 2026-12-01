@@ -1,0 +1,67 @@
+const {test}=require("node:test");
+const assert=require("node:assert/strict");
+const {createActivity}=require("../level-activity");
+const {policy,assess}=require("../levelling");
+const {parseCurve,progression}=require("../level-progression");
+
+test("all three curves round each target level before summing, with stable boundaries",()=>{
+  for(const [name,raw] of Object.entries({
+    linear:l=>100*l+75, exponential:l=>5*l*l+50*l+75, constant:()=>1000,
+  })){
+    const {need,cumulative,levelOf}=progression({xpCurve:parseCurve(name,"0.53")});
+    let total=0;
+    for(let target=1;target<=50;target++){
+      const cost=Math.round(raw(target)*53/100);
+      assert.equal(need(target-1),cost);
+      total+=cost;
+      assert.equal(cumulative(target),total);
+      assert.deepEqual(levelOf(total-1),{level:target-1,into:cost-1});
+      assert.deepEqual(levelOf(total),{level:target,into:0});
+    }
+  }
+  assert.equal(progression({}).cumulative(1),100);
+  assert.equal(progression({xpCurve:parseCurve("linear","0.5")}).need(9),538);
+});
+
+test("message word mode honors restrictions and additive boosters",()=>{
+  const g={xpPolicy:{max:10,duplicate:0,mode:"perword",boosters:"stack",allowChannels:["parent"],
+    role:{role:1.25},channel:{parent:1.1},boost:1}};
+  const msg={author:{id:"user"},guild:{id:"guild"},content:"ciao tutti bb",channel:{id:"child",parentId:"parent"},
+    member:{roles:{cache:new Map([["role",true]])}}};
+  assert.equal(assess(msg,policy(g)).amount,27);
+  assert.equal(assess({...msg,content:"... ...... ciao!"},policy(g)),null);
+  assert.equal(assess({...msg,channel:{id:"elsewhere"}},policy(g)),null);
+  g.xpPolicy.threads=false;
+  assert.equal(assess({...msg,channel:{...msg.channel,isThread:()=>true}},policy(g)),null);
+});
+
+test("reaction rewards use actual eligible members, ignoring bots and self reactions",async()=>{
+  const guild={id:"guild",members:{cache:new Map()}};
+  for (const id of ["giver","receiver"]) guild.members.cache.set(id,{user:{id}});
+  const g={leveling:true,xpPolicy:{reaction:{mode:"both"}}}, awards=[];
+  const activity=createActivity({getGuild:()=>g,policy,award:async (m,_,source)=>awards.push([m.author.id,source])});
+  const r={message:{guild,channel:{id:"channel"},author:{id:"receiver"}}};
+  await activity.reactionAdd(r,{id:"giver"});
+  await activity.reactionAdd(r,{id:"receiver"});
+  await activity.reactionAdd(r,{id:"other",bot:true});
+  assert.deepEqual(awards,[["giver","reaction"],["receiver","reaction"]]);
+});
+
+test("voice XP waits for the configured quorum, excludes muted members, and resets on movement",async()=>{
+  const g={leveling:true,xpPolicy:{voice:{mode:"on",seconds:5,members:2}}}, awards=[];
+  const guild={id:"guild",voiceStates:{cache:new Map()}};
+  const activity=createActivity({getGuild:()=>g,policy,award:async m=>awards.push([m.author.id,m.channel.id])});
+  const state=(id,mute)=>({guild,id,channelId:"one",channel:{id:"one"},mute,member:{user:{id}}});
+  const a=state("a",false), b=state("b",true);
+  guild.voiceStates.cache.set(a.id,a).set(b.id,b);
+  await activity.voiceTick([guild],10000);
+  b.mute=false;
+  await activity.voiceTick([guild],15000);
+  assert.equal(awards.length,0);
+  await activity.voiceTick([guild],20000);
+  assert.deepEqual(awards,[["a","one"],["b","one"]]);
+  activity.voiceUpdate(b,{...b,channelId:"two"});
+  b.channelId="two"; b.channel={id:"two"};
+  await activity.voiceTick([guild],25000);
+  assert.equal(awards.length,2);
+});
