@@ -4,7 +4,13 @@
 
 ## Music
 
-Use `,help Music` to open the three Music pages. Join a regular Discord voice channel, then use `,play` with an audio attachment on the same message. You can also paste a direct HTTPS link to an approved audio file. The Music commands follow the server's configured prefix.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:4d13867a0d0e65058c125df3c4ff221315c1897b8b993447e1636902f4cdd2b7 -->
+
+Use `,help Music` to open the three Music pages. Join a regular Discord voice channel, then use `,play` with an audio attachment on the same message. You can also paste a direct HTTPS link to an approved audio file. Music commands use the comma prefix.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Queue: `play`, `queue`, `remove`, `move`, `shuffle`, `clearqueue`. Playback: `nowplaying`, `pause`, `resume`, `skip`, `stop`, `loop`, `volume`. Connection: `join`, `leave`.
 
@@ -64,7 +70,13 @@ Run `npm test` to verify command dispatch, moderation imports and its OCR, XP im
 
 <!-- /coderabbit-ai-generated:v1 -->
 2. Run `,levelling sync preview` to see how many members match and how many XP totals would increase.
-3. Run `,levelling sync` to apply the sync. It requires **Manage Server**, and the bot needs the **Server Members Intent** enabled. Both `levelling` and `leveling` follow the server's configured prefix.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:c41bb46e3a761ef0fe7f0b30e6fe70b13d1c088ac0e105f22bb34f2292251d10 -->
+
+3. Run `,levelling sync` to apply the sync. It requires **Manage Server**, and the bot needs the **Server Members Intent** enabled. Both `,levelling` and `,leveling` use the comma prefix.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- coderabbit-ai-generated:v1 -->
 
@@ -125,7 +137,15 @@ Existing installations continue periodic role reconciliation until explicitly op
 
 <!-- coderabbit-ai-generated-section:v1:4f0bb3383c8bf7a50bf0f13611d842e8dd93beabe3048935f53a9b8aca23261f -->
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:408ec14acffec1370bde47c1d02d5687b677e6bc708ab478a655a4973c4511d6 -->
+
 ### XP, rewards and rankings
+
+**Leveling starts off on new servers.** For Arcane-style settings, run `,levelling config arcane` before `,levelling on`. The preset is optional: `,levelling on` alone enables XP with the existing settings. Run `,levelling doctor` on Discord to check storage, XP status and reward permissions.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 - `,levelling on|off`, `,levelling status [@member]`, `,levelling doctor`: enable chat XP, inspect cooldown and diagnose delivery. Enable **Message Content** and **Server Members** intents in the Developer Portal. The bot requests both at startup. In both guilds grant **Manage Roles** and place the bot above its managed roles; allow **View Channel / Send Messages / Attach Files** where appropriate.
 <!-- coderabbit-ai-generated:v1 -->
@@ -161,7 +181,13 @@ Existing installations continue periodic role reconciliation until explicitly op
 
 ### Arcane-style leveling options
 
-Use `,levelling config arcane` to use linear progression on a server that has no XP and no selected curve. The preset also defaults duplicate filtering to off and chooses the highest XP booster; it preserves explicitly configured settings. A server with existing XP keeps its current curve, total XP and levels. Its members retain their rewards. All options work with the existing comma commands.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:0adcc829ad5078006082bfa84e4f72934cb2472730bc25eb43b0f19dfbf62172 -->
+
+Use `,levelling config arcane` to use linear progression on a server that has no XP and no selected curve. The preset also defaults duplicate filtering to off and chooses the highest XP booster; it preserves explicitly configured settings. A server with existing XP keeps its current curve, total XP and levels. Its members retain their rewards. All options work with the existing comma commands. Use `,levelling config curve flat [multiplier]` as an alias for `constant` (1,000 XP per level at multiplier 1). The same curve-change restrictions apply.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 | Command | Behavior |
 | --- | --- |
@@ -197,16 +223,28 @@ Reference: [Arcane leveling settings](https://docs.arcane.bot/plugins/leveling/s
 
 <!-- coderabbit-ai-generated-section:v1:555fe7457eb72381d143a5d6af60b357a96c7a5a5823941f959f71a68fb99e9c -->
 
-### Importing progress and using the reference archive
+<!-- coderabbit-ai-generated:v1 -->
 
-`arcane-leveling.zip` is the comparison source, not a second service. Start only this repository's `npm start` entry point. Chat, reactions and voice all write through the same XP and announcement code.
+<!-- coderabbit-ai-generated-section:v1:9cfeba7e7b358986bacdc5f43e4e0bba092381f43c685299b77679d2ac527a66 -->
+
+### Importing progress
+
+Start the bot with `npm start`. Chat, reactions and voice all write through the same XP and announcement code.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 - Attach a CSV or JSON export and use `,lbread preview`, then `,lbread apply` to save. Include `user_id` and either `xp` or `level` (or both); JSON IDs must be strings. JSON arrays, `players` / `users` arrays, and maps keyed by Discord ID are supported. Imports are limited to current human members. The stored result is the highest of the existing XP, imported XP and the threshold for the exported level under this server's curve.
 - Enable `,levelling config adoptroles on` to pick up the highest mapped reward role on the first eligible activity of a member without an XP record. It does not send historical level-up notices. It is off by default; use `,levelling sync` to review or recover existing records in bulk.
 - Use `,levelling config bonus global 1.5 60` for a one-hour server bonus, or `,levelling config bonus user @member 2 30` for a member. Role and channel targets work the same way. Omit minutes for a permanent bonus; replace the multiplier with `off` to delete it. Existing stacking modes still apply. Rules for a category also cover its channels and their threads.
 - Existing level-up templates also accept `{level.previous}` and `{server.name}`. Use the existing level channel and template commands to configure notifications.
 
-The archive runs a separate bot with a different progression convention and cooldowns held in memory. This integration retains existing curves, PostgreSQL cooldowns and the persistent queue for announcements in the configured channel.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:9b4677713dafd58246c1a82cffe2f636eae1eb8b86110b531cc2ca9e85a4877a -->
+
+Imported progress uses the server's existing XP curve, while organic XP keeps its PostgreSQL cooldowns and durable announcements.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### Upgrade and rollback on Railway
 
@@ -221,7 +259,13 @@ The archive runs a separate bot with a different progression convention and cool
 
 ### CI and licensing
 
-`npm ci && npm test` runs on pushes and pull requests with PostgreSQL and FFmpeg. Locally, set `TEST_DATABASE_URL` to a disposable PostgreSQL database where the test user can create schemas. On GitHub select **Node and PostgreSQL tests** as a required status check for the protected branch. Fonts: [Poppins OFL](licenses/Poppins-OFL.txt); application code: [LICENSE](LICENSE).
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:5fc940cac960c736ceb698faeed41f87988866b16b2625854ab04dde5e20a2ba -->
+
+Before deploying, run `npm ci && npm test` with `TEST_DATABASE_URL` set to a disposable PostgreSQL database whose test user can create schemas. The same suite runs in GitHub Actions with PostgreSQL and FFmpeg. On GitHub, select **Node and PostgreSQL tests** as a required status check for the protected branch. In the target Discord server, run `,levelling doctor` after deployment and before enabling XP on a new server. Fonts: [Poppins OFL](licenses/Poppins-OFL.txt); application code: [LICENSE](LICENSE).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 
