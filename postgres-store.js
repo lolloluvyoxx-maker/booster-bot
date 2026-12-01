@@ -371,11 +371,12 @@ async function openPostgres(connectionString, seed, { onLost } = {}) {
       acknowledgeLevelAnnouncement: (g,id) => outbox.query(
         "DELETE FROM level_announcement_outbox WHERE guild_id=$1 AND id=$2",[g,id],
       ),
-      award: (g, u, amount, cooldown, announcements = [], expected, source = "chat") =>
+      award: (g, u, amount, cooldown, announcements = [], expected, source = "chat", adopted = 0) =>
         run(async () => {
           if (!["chat","reaction","voice"].includes(source)) throw new Error("Invalid XP source");
           safe(amount, "award");
           safe(cooldown, "cooldown");
+          safe(adopted, "recovered level");
           const key=keyOf(g,u);
           const before=JSON.parse(previous.xp.get(key)||"{}");
           if (expected!=null && (before.total??0)!==expected) throw new Error("XP snapshot changed");
@@ -387,10 +388,10 @@ async function openPostgres(connectionString, seed, { onLost } = {}) {
               SELECT floor(extract(epoch from clock_timestamp())*1000)::bigint AS at,
                      set_config('xx.source',$6,true),
                      set_config('xx.actor',$2,true),
-                     set_config('xx.reason','eligible ' || $6,true)
+                     set_config('xx.reason',CASE WHEN $7::integer>0 THEN 'existing reward role and eligible ' ELSE 'eligible ' END || $6,true)
             ), award AS (
-              INSERT INTO member_xp(guild_id,user_id,total,last_award_at,extra)
-              SELECT $1,$2,$3,CASE WHEN $6='chat' THEN at ELSE 0 END,
+              INSERT INTO member_xp(guild_id,user_id,total,last_award_at,synced_reward_level,extra)
+              SELECT $1,$2,$3,CASE WHEN $6='chat' THEN at ELSE 0 END,$7,
                      CASE WHEN $6='chat' THEN '{}'::json
                           ELSE json_build_object('activityLast',json_build_object($6,at)) END
               FROM stamp
@@ -402,23 +403,25 @@ async function openPostgres(connectionString, seed, { onLost } = {}) {
                   jsonb_set(member_xp.extra::jsonb,'{activityLast}',
                     coalesce(member_xp.extra::jsonb->'activityLast','{}'::jsonb) ||
                     (excluded.extra::jsonb->'activityLast'))::json END,
+                synced_reward_level=greatest(member_xp.synced_reward_level,excluded.synced_reward_level),
                 updated_at=now()
               WHERE (SELECT at FROM stamp) -
                 CASE WHEN $6='chat' THEN member_xp.last_award_at
                 ELSE coalesce((member_xp.extra->'activityLast'->>$6)::bigint,0) END >= $4
-              RETURNING total,last_award_at,extra
+              RETURNING total,last_award_at,synced_reward_level,extra
             ), enqueue AS (
               INSERT INTO level_announcement_outbox(guild_id,id,payload)
               SELECT $1, item->>'id', item FROM award
               CROSS JOIN json_array_elements($5::json) WITH ORDINALITY AS entries(item, ordinal)
               ORDER BY ordinal
-            ) SELECT total,last_award_at,extra FROM award`,
-            [g,u,amount,cooldown,JSON.stringify(announcements),source],
+            ) SELECT total,last_award_at,synced_reward_level,extra FROM award`,
+            [g,u,amount,cooldown,JSON.stringify(announcements),source,adopted],
           );
           if (!r) return null;
           const xp = {
               ...before,
               ...r.extra,
+              ...(r.synced_reward_level ? {syncedRewardLevel:r.synced_reward_level} : {}),
               total: safe(r.total, "XP"),
               last: safe(r.last_award_at, "timestamp"),
             };

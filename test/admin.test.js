@@ -297,15 +297,13 @@ test("configured bot owner can use protected and hidden commands without server 
   assert.equal(f.cfg.leveling, true);
   await dispatch({ ...f.msg, content: ",booster enable" });
   assert.equal(f.cfg.booster.enabled, true);
-  await dispatch({ ...f.msg, content: ",prefix !" });
-  assert.equal(f.cfg.prefix, "!");
   f.msg.author = f.members.get(NINA).user;
   f.msg.member = f.members.get(NINA);
   f.msg.member.permissions = { has: () => false };
   f.cfg.antiminor.enabled = false;
-  await dispatch({ ...f.msg, content: "!levelling off" });
+  await dispatch({ ...f.msg, content: ",levelling off" });
   assert.equal(f.cfg.leveling, true);
-  await dispatch({ ...f.msg, content: "!booster disable" });
+  await dispatch({ ...f.msg, content: ",booster disable" });
   assert.equal(f.cfg.booster.enabled, true);
 });
 
@@ -812,6 +810,53 @@ test("a level-up remains announced when an import replaces its record while role
     assert.equal(announcements.length,1);
     assert.match(announcements[0].content,/level \*\*2\*\*/);
   } finally {release();await retry;}
+});
+
+test("only comma commands dispatch, even with an older custom prefix",async()=>{
+  const f=fixture(), chat=client.listeners("messageCreate")[0], interact=client.listeners("interactionCreate")[0];
+  f.cfg.prefix="/";
+  for(const content of ["/levelling on","!levelling on",`<@${client.user.id}> levelling on`]) await chat({...f.msg,content});
+  await interact({isChatInputCommand:()=>true,commandName:"levelling",
+    reply:()=>assert.fail("slash reply"),deferReply:()=>assert.fail("slash dispatch")});
+  assert.equal(f.cfg.leveling,false);
+  await chat({...f.msg,content:",levelling on"});
+  assert.equal(f.cfg.leveling,true);
+  await chat({...f.msg,content:",prefix !"});
+  assert.equal(f.cfg.prefix,",");
+});
+
+test("Claude export import previews, restores level floors, and never decreases existing XP",async t=>{
+  const f=fixture();
+  f.cfg.xp[NINA]={total:1000,last:0};
+  f.msg.attachments.set("file",{name:"levels.json",url:"https://cdn.discordapp.com/attachments/1/2/levels.json"});
+  t.mock.method(global,"fetch",async()=>new Response(JSON.stringify({players:[
+    {id:ALEX,xp:1,level:2},{id:NINA,xp:10},{id:OTHER,xp:5000}
+  ]})));
+  await f.run("lbread","preview");
+  assert.equal(f.cfg.xp[ALEX],undefined);
+  await f.run("lbread","apply");
+  assert.equal(f.cfg.xp[ALEX].total,cumulative(2));
+  assert.equal(f.cfg.xp[NINA].total,1000);
+  assert.equal(f.cfg.xp[OTHER],undefined);
+});
+
+test("first eligible activity recovers a held level once without false level-up announcements",async()=>{
+  const f=fixture(), chat=client.listeners("messageCreate")[0];
+  const levels=[];
+  f.cfg.leveling=true;
+  f.cfg.levelChannel=CHAN;
+  f.cfg.xpPolicy={min:15,max:15,adoptRoles:true};
+  f.cfg.levelRewards={2:ROLE};
+  f.guild.roles.cache.set(ROLE,{});
+  f.msg.member.roles.cache.set(ROLE,{});
+  f.guild.channels.cache.set(CHAN,{isSendable:()=>true,send:async p=>levels.push(p.content)});
+  await Promise.all(["first chat","same moment"].map(content=>chat({...f.msg,content})));
+  assert.equal(f.cfg.xp[ALEX].total,cumulative(2)+15);
+  assert.equal(f.cfg.xp[ALEX].syncedRewardLevel,2);
+  assert.deepEqual(levels,[]);
+  f.cfg.xp[ALEX].total=15; f.cfg.xp[ALEX].last=0;
+  await chat({...f.msg,content:"existing records are not adopted"});
+  assert.equal(f.cfg.xp[ALEX].total,30);
 });
 
 test("live XP applies the selected curve and level cap while a populated server keeps its curve", async () => {
