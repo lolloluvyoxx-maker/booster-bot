@@ -189,6 +189,15 @@ test("configured announcements commit with XP, survive restart, and acknowledge 
   db=await openPostgres(url.href,()=>assert.fail());
   assert.equal(db.data.guilds["91"].xp["92"].total,500);
   assert.deepEqual(await db.pendingLevelAnnouncements("91",now),expected.slice(1));
+  assert.equal((await db.award("91","92",10,60000,[],500,"reaction")).total,510);
+  assert.equal((await db.award("91","92",5,60000,[],510,"voice")).total,515);
+  assert.equal(await db.award("91","92",10,60000,[],515,"reaction"),null);
+  assert.deepEqual((await db.history("91","92")).slice(0,3).map(row=>row.source),["voice","reaction","chat"]);
+  await db.close();db=null;
+  db=await openPostgres(url.href,()=>assert.fail());
+  assert.equal(db.data.guilds["91"].xp["92"].total,515);
+  assert.ok(db.data.guilds["91"].xp["92"].activityLast.voice>0);
+  assert.equal(await db.award("91","92",10,60000,[],515,"reaction"),null);
   await db.acknowledgeLevelAnnouncement("91","2");
   assert.deepEqual(await db.pendingLevelAnnouncements("91",now+360000),[expected[0],expected[2]]);
 

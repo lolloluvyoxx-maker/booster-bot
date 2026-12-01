@@ -5,6 +5,10 @@ const commands = [
     .setDescription("Show a member’s level and XP")
     .addUserOption((o) => o.setName("member").setDescription("Server member")),
   new SlashCommandBuilder()
+    .setName("level")
+    .setDescription("Show a member’s level and XP")
+    .addUserOption((o) => o.setName("member").setDescription("Server member")),
+  new SlashCommandBuilder()
     .setName("leaderboard")
     .setDescription("Show the XP leaderboard"),
   new SlashCommandBuilder()

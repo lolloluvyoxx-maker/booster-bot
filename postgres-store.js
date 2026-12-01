@@ -371,8 +371,9 @@ async function openPostgres(connectionString, seed, { onLost } = {}) {
       acknowledgeLevelAnnouncement: (g,id) => outbox.query(
         "DELETE FROM level_announcement_outbox WHERE guild_id=$1 AND id=$2",[g,id],
       ),
-      award: (g, u, amount, cooldown, announcements = [], expected) =>
+      award: (g, u, amount, cooldown, announcements = [], expected, source = "chat") =>
         run(async () => {
+          if (!["chat","reaction","voice"].includes(source)) throw new Error("Invalid XP source");
           safe(amount, "award");
           safe(cooldown, "cooldown");
           const key=keyOf(g,u);
@@ -382,29 +383,42 @@ async function openPostgres(connectionString, seed, { onLost } = {}) {
           // transaction of this statement. The enqueue depends on RETURNING,
           // so a cooldown rejection never inserts an announcement.
           const {rows:[r]} = await c.query(
-            `WITH award AS (
-              INSERT INTO member_xp(guild_id,user_id,total,last_award_at)
-              SELECT $1,$2,$3,floor(extract(epoch from clock_timestamp())*1000)::bigint
-              FROM (SELECT set_config('xx.source','chat',true),
-                           set_config('xx.actor',$2,true),
-                           set_config('xx.reason','eligible message',true)) AS labels
+            `WITH stamp AS MATERIALIZED (
+              SELECT floor(extract(epoch from clock_timestamp())*1000)::bigint AS at,
+                     set_config('xx.source',$6,true),
+                     set_config('xx.actor',$2,true),
+                     set_config('xx.reason','eligible ' || $6,true)
+            ), award AS (
+              INSERT INTO member_xp(guild_id,user_id,total,last_award_at,extra)
+              SELECT $1,$2,$3,CASE WHEN $6='chat' THEN at ELSE 0 END,
+                     CASE WHEN $6='chat' THEN '{}'::json
+                          ELSE json_build_object('activityLast',json_build_object($6,at)) END
+              FROM stamp
               WHERE true
               ON CONFLICT(guild_id,user_id) DO UPDATE SET
                 total=least(9007199254740991,member_xp.total+excluded.total),
-                last_award_at=excluded.last_award_at, updated_at=now()
-              WHERE excluded.last_award_at-member_xp.last_award_at >= $4
-              RETURNING total,last_award_at
+                last_award_at=CASE WHEN $6='chat' THEN excluded.last_award_at ELSE member_xp.last_award_at END,
+                extra=CASE WHEN $6='chat' THEN member_xp.extra ELSE
+                  jsonb_set(member_xp.extra::jsonb,'{activityLast}',
+                    coalesce(member_xp.extra::jsonb->'activityLast','{}'::jsonb) ||
+                    (excluded.extra::jsonb->'activityLast'))::json END,
+                updated_at=now()
+              WHERE (SELECT at FROM stamp) -
+                CASE WHEN $6='chat' THEN member_xp.last_award_at
+                ELSE coalesce((member_xp.extra->'activityLast'->>$6)::bigint,0) END >= $4
+              RETURNING total,last_award_at,extra
             ), enqueue AS (
               INSERT INTO level_announcement_outbox(guild_id,id,payload)
               SELECT $1, item->>'id', item FROM award
               CROSS JOIN json_array_elements($5::json) WITH ORDINALITY AS entries(item, ordinal)
               ORDER BY ordinal
-            ) SELECT total,last_award_at FROM award`,
-            [g,u,amount,cooldown,JSON.stringify(announcements)],
+            ) SELECT total,last_award_at,extra FROM award`,
+            [g,u,amount,cooldown,JSON.stringify(announcements),source],
           );
           if (!r) return null;
           const xp = {
               ...before,
+              ...r.extra,
               total: safe(r.total, "XP"),
               last: safe(r.last_award_at, "timestamp"),
             };

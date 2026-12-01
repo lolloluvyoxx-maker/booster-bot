@@ -10,19 +10,55 @@ const defaults = {
   channel: {},
   role: {},
   boost: 1,
+  mode: "random",
+  messages: true,
+  allowChannels: [],
+  threads: true,
+  forums: true,
+  voiceText: true,
+  boosters: "legacy",
+  maxLevel: 0,
+  reaction: { mode: "off", min: 15, max: 25, seconds: 300 },
+  voice: { mode: "off", min: 15, max: 25, seconds: 180, members: 2, antiAfk: true },
 };
 function policy(g) {
-  return { ...defaults, ...g.xpPolicy };
+  const config = g.xpPolicy;
+  return { ...defaults, ...config,
+    reaction: { ...defaults.reaction, ...config?.reaction },
+    voice: { ...defaults.voice, ...config?.voice } };
 }
-function assess(m, cfg, now = Date.now()) {
-  if (m.author.bot || m.system || m.webhookId) return null;
+function permitted(m, cfg) {
   const roles = m.member?.roles?.cache;
   const channels = [m.channel.id, m.channel.parentId].filter(Boolean);
-  if (
-    channels.some((id) => cfg.channels.includes(id)) ||
-    cfg.roles.some((id) => roles?.has(id))
-  )
-    return null;
+  return !m.author.bot && !m.system && !m.webhookId &&
+    (!cfg.roles.length || (roles && !cfg.roles.some(id => roles.has(id)))) &&
+    !channels.some(id => cfg.channels.includes(id)) &&
+    (!cfg.allowChannels.length || channels.some(id => cfg.allowChannels.includes(id)));
+}
+function amountFor(m, cfg, min, max, words) {
+  const roles = m.member?.roles?.cache;
+  const channels = [m.channel.id, m.channel.parentId].filter(Boolean);
+  const weights = Object.entries(cfg.role).filter(([id]) => roles?.has(id)).map(([, n]) => n);
+  const channel = (cfg.channel[channels[0]] ?? cfg.channel[channels[1]]) ?? 1;
+  const boost = m.member?.premiumSince ? cfg.boost : 1;
+  const factors = [...weights, channel, boost];
+  const factor = cfg.boosters === "highest" ? Math.max(...factors)
+    : cfg.boosters === "stack" ? 1 + factors.reduce((sum, n) => sum + (n - 1), 0)
+    : (weights.length ? Math.max(...weights) : 1) * channel * boost;
+  const base = words === undefined ? min + Math.floor(Math.random() * (max - min + 1)) : max * words;
+  return Math.max(1, Math.round(base * factor));
+}
+function assessActivity(m, cfg, source) {
+  if (!permitted(m, cfg) || cfg[source].mode === "off") return null;
+  const {min,max} = cfg[source];
+  return { amount: amountFor(m, cfg, min, max), accepted() {} };
+}
+function assess(m, cfg, now = Date.now()) {
+  if (!cfg.messages || !permitted(m, cfg)) return null;
+  const ch = m.channel;
+  const forum = ch.isThread?.() && [15,16].includes(ch.parent?.type);
+  if ((forum && !cfg.forums) || (ch.isThread?.() && !forum && !cfg.threads) ||
+      ([2,13].includes(ch.type) && !cfg.voiceText)) return null;
   const text = m.content
     .trim()
     .normalize("NFKC")
@@ -33,35 +69,23 @@ function assess(m, cfg, now = Date.now()) {
     !(cfg.length <= 1 && (m.attachments?.size || m.stickers?.size))
   )
     return null;
-  const fingerprint = crypto
-    .createHash("sha256")
-    .update(
-      text ||
-        [...(m.attachments?.keys() || []), ...(m.stickers?.keys() || [])].join(
-          ":",
-        ),
-    )
-    .digest("base64url");
-  const key = m.guild.id + ":" + m.author.id,
-    old = hashes.get(key);
-  if (old?.fingerprint === fingerprint && now - old.at < cfg.duplicate * 1000)
+  let words;
+  if (cfg.mode === "perword") {
+    const tokens = text.match(/[\p{L}\p{N}]{3,}/gu) || [];
+    const letters = text.match(/[\p{L}\p{N}]/gu)?.length ?? 0;
+    if (!tokens.length || letters <= [...text].length - letters) return null;
+    words = tokens.length;
+  }
+  const fingerprint = cfg.duplicate ? crypto.createHash("sha256")
+    .update(text || [...(m.attachments?.keys() || []), ...(m.stickers?.keys() || [])].join(":"))
+    .digest("base64url") : null;
+  const key = m.guild.id + ":" + m.author.id, old = hashes.get(key);
+  if (fingerprint && old?.fingerprint === fingerprint && now - old.at < cfg.duplicate * 1000)
     return null;
-  const weights = Object.entries(cfg.role)
-    .filter(([id]) => roles?.has(id))
-    .map(([, n]) => n);
-  const factor =
-    (weights.length ? Math.max(...weights) : 1) *
-    (cfg.channel[channels[0]] ?? cfg.channel[channels[1]] ?? 1) *
-    (m.member?.premiumSince ? cfg.boost : 1);
   return {
-    amount: Math.max(
-      1,
-      Math.round(
-        (cfg.min + Math.floor(Math.random() * (cfg.max - cfg.min + 1))) *
-          factor,
-      ),
-    ),
+    amount: amountFor(m, cfg, cfg.min, cfg.max, words),
     accepted() {
+      if (!fingerprint) return;
       hashes.delete(key);
       hashes.set(key, { fingerprint, at: now });
       if (hashes.size > 50000) hashes.delete(hashes.keys().next().value);
@@ -115,10 +139,32 @@ function configure(current, args) {
     factor(v[2])
   )
     cfg[v[0]][id(v[1])] = +v[2];
+  else if (what === "mode" && v.length === 1 && ["random","perword"].includes(v[0]))
+    cfg.mode = v[0];
+  else if (what === "maxlevel" && v.length === 1 && int(v[0], 0, 10000))
+    cfg.maxLevel = +v[0];
+  else if (["messages","threads","forums","voicetext"].includes(what) && v.length === 1 && ["on","off"].includes(v[0]))
+    cfg[what === "voicetext" ? "voiceText" : what] = v[0] === "on";
+  else if (what === "allow" && v.length === 2 && id(v[0]) && ["on","off"].includes(v[1])) {
+    cfg.allowChannels = cfg.allowChannels.filter(ch => ch !== id(v[0]));
+    if (v[1] === "on") cfg.allowChannels.push(id(v[0]));
+  } else if (what === "boosters" && v.length === 1 && ["legacy","highest","stack"].includes(v[0]))
+    cfg.boosters = v[0];
+  else if (what === "reaction" && v.length === 1 && ["off","add","receive","both"].includes(v[0]))
+    cfg.reaction.mode = v[0];
+  else if (what === "voice" && v.length === 1 && ["off","on"].includes(v[0]))
+    cfg.voice.mode = v[0];
+  else if (["voice","reaction"].includes(what) && v.length === 3 &&
+      int(v[0], 1, 1000) && int(v[1], +v[0], 1000) && int(v[2], 5, 3600))
+    Object.assign(cfg[what], {min:+v[0], max:+v[1], seconds:+v[2]});
+  else if (what === "voice" && v.length === 2 && v[0] === "antiafk" && ["on","off"].includes(v[1]))
+    cfg.voice.antiAfk = v[1] === "on";
+  else if (what === "voice" && v.length === 2 && v[0] === "members" && int(v[1], 1, 99))
+    cfg.voice.members = +v[1];
   else return null;
   return cfg;
 }
-module.exports = { policy, assess, configure };
+module.exports = { policy, assess, assessActivity, configure };
 
 const need = (l) => 5 * l * l + 50 * l + 100;
 function cumulative(l) {
