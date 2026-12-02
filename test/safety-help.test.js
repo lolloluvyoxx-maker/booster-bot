@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const { Collection, PermissionFlagsBits: P } = require("discord.js");
 const { client, cmds, G, PAGES, helpMessage, minorCheck } = require("../index");
 
-const OWNER = "270644995390832651", USER = "100000000000000099", BOT = "100000000000000088";
+const OWNER = "100000000000000066", USER = "100000000000000099", BOT = "100000000000000088";
 const gid = "100000000000000011", parent = "100000000000000012", logId = "100000000000000013";
 const id = "100000000000000014";
 
@@ -14,7 +14,10 @@ test("all canonical listed commands are documented in help and the database tool
   assert.deepEqual(documented.sort(), [...new Set([...cmds.values()].map((cmd) => cmd.name))].filter((name) => name !== "db").sort());
 });
 
-test("General opens first and is first in menu and paging for both audiences", async () => {
+test("General opens first and is first in menu and paging for both audiences", async (t) => {
+  const prior = process.env.BOT_OWNER_ID;
+  process.env.BOT_OWNER_ID = OWNER;
+  t.after(() => { if (prior === undefined) delete process.env.BOT_OWNER_ID; else process.env.BOT_OWNER_ID = prior; });
   for (const userId of [OWNER, USER]) {
     for (const args of [[], ["1"], ["general"]]) {
       let payload;

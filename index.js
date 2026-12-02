@@ -97,13 +97,13 @@ function withRewardMember(gid, uid, action) {
   return job.finally(()=>{ if (rewardMemberJobs.get(key) === job) rewardMemberJobs.delete(key); });
 }
 // Caller serializes XP mutations per guild. Swap only after durable success.
-async function commitXp(id,state,next,meta={source:"sync"}) {
+async function commitXp(id,state,next,meta={source:"sync"}, patch={}) {
   const old=state.xp;
   if(postgres){
     await queueDb(async()=>{
-      try{await postgres.write({...db,guilds:{...db.guilds,[id]:{...state,xp:next}}},meta);}
+      try{await postgres.write({...db,guilds:{...db.guilds,[id]:{...state,...patch,xp:next}}},meta);}
       catch(e){console.error("[xp commit]",e.code||e.name);throw new LevelSyncError("Couldn't save the XP database. No sync changes were applied.");}
-      state.xp=next;
+      Object.assign(state,patch,{xp:next});
     });return;
   }
   const ledger=db.xpLedger??=[], size=ledger.length;
@@ -111,8 +111,9 @@ async function commitXp(id,state,next,meta={source:"sync"}) {
     const before=xpTotal(old[uid]?.total??0),total=xpTotal(next[uid]?.total??0);
     if(before!==total && before!==null && total!==null)ledger.push(fileEntry(id,uid,total-before,total,meta));
   }
-  const wasDirty=dirty;state.xp=next;save();
-  if(!flushFile()){ledger.length=size;state.xp=old;dirty=wasDirty;throw new LevelSyncError("Couldn't save the XP database. No sync changes were applied.");}
+  const wasDirty=dirty, prior=Object.fromEntries(Object.keys(patch).map(key=>[key,state[key]]));
+  Object.assign(state,patch,{xp:next});save();
+  if(!flushFile()){ledger.length=size;Object.assign(state,prior,{xp:old});dirty=wasDirty;throw new LevelSyncError("Couldn't save the XP database. No sync changes were applied.");}
 }
 function fileEntry(guild_id,user_id,delta,total,{source,actor,reason=source,undo}){
   return {id:require("node:crypto").randomUUID(),guild_id,user_id,at:new Date().toISOString(),delta,total,source,actor,reason,undo_of:undo};
@@ -123,7 +124,7 @@ const DEFAULTS = () => ({
   leveling: false, levelCooldown: 60, levelChannel: null, levelMessage: "{user} reached level **{level}**",
   levelRewards: {}, xp: {}, cases: [], caseSeq: 0, modImport: {}, modLive: {},
   pingOnJoin: { enabled: false, channelIds: [], card: true, ghost: false, message: "welcome {user} to {server}! you're member #{count}." },
-  sticky: {},
+  sticky: {}, channelLocks: {}, channelHides: {}, pendingRewardCleanup: {},
   antiminor: { enabled: false, channels: [], mediaChannels: [], logChannel: null, modRole: null },
   booster: {
     enabled: false, autoSweep: true, autoKick: false, roleId: null, dm: false, logChannel: null, exemptRoles: [],
@@ -194,7 +195,7 @@ const PAGES = {
   4: { cat: "Leveling", rows: [
     ["lbread", "[preview|apply|roles|export]", "read XP from a pasted leaderboard or level roles"],
     ["rank", "[user]", "show your (or someone's) level and xp progress"],
-    ["resetxp", "<@user | all>", "reset a member's xp, or the whole server with `all`"],
+    ["resetxp", "<@user | all>", "reset a member's xp, or preview and confirm a full reset"],
     ["setlevel", "<@user> <level>", "set a member's level (xp progress resets to 0)"],
   ] },
   5: { cat: "Moderation", rows: [
@@ -210,7 +211,7 @@ const PAGES = {
     ["history", "<@user|id>", "list every moderation case of a member"],
     ["kick", "<@user> [reason]", "kick a member from the server"],
     ["lock", "[#channel] [reason]", "stop @everyone from sending messages in a channel"],
-    ["lockdown", "[off]", "lock (or unlock) every text channel at once"],
+    ["lockdown", "[confirm|off]", "preview, confirm or restore a server lockdown"],
     ["modconfig", "[status|log|dm|reason|immune]", "configure the moderation system"],
   ] },
   7: { cat: "Moderation", rows: [
@@ -225,7 +226,7 @@ const PAGES = {
     ["modread", "[message link|set|clear|link]", "import another bot’s moderation stats"],
     ["untimeout", "<@user> [reason]", "remove a member's timeout early"],
     ["warn", "<@user> [reason]", "issue a formal warning to a member"],
-    ["warnings", "[@user]", "list warnings (optionally for one user)"],
+    ["warnings", "[@user]", "view your warnings; staff can view all warnings"],
   ] },
   12: { cat: "Safety", rows: [
     ["antiminor", "[status|enable|disable|log|modrole|watch|attach|test]", "detect & remove self-reported minors (admin only)"],
@@ -259,9 +260,8 @@ const PAGES = {
 const VALID_PAGES = [GENERAL_PAGE, ...Object.keys(PAGES).map(Number).filter((page) => page !== GENERAL_PAGE).sort((a, b) => a - b)];
 const firstPageOf = (cat) => VALID_PAGES.find((page) => PAGES[page].cat === cat);
 // Booster + Safety are invisible (help pages, menu, help <command>) and their commands are ignored for everybody except this user id
-const SECRET_OWNER = "270644995390832651";
 // The configured ID replaces the legacy owner ID for bot-wide access.
-const isBotOwner = (id) => Boolean(id) && id === (process.env.BOT_OWNER_ID || SECRET_OWNER);
+const {isOwner:isBotOwner,resolve:resolveOwnerApplication}=require("./bot-owner").ownerAccess(()=>client.application);
 const hasMemberPermission = (m, permission) => isBotOwner(m.author?.id) || Boolean(m.member?.permissions?.has(permission));
 const HIDDEN_CATS = new Set(["Booster", "Safety"]);
 const HIDDEN_CMDS = new Set(["booster", "antiminor", "study"]);
@@ -937,18 +937,24 @@ const usage = (m, p, u) => m.reply({
 }).catch(() => {});
 
 const idOf = (s) => { const x = /^(?:<(?:@!?|@&|#)(\d{15,25})>|(\d{15,25}))$/.exec(String(s || "").trim()); return x ? x[1] || x[2] : ""; };
-async function getMember(m, arg) {
+async function getMember(m, arg, {strict=false} = {}) {
   const id = idOf(arg);
   if (id) return m.guild.members.fetch(id).catch(() => null);
   const q = String(arg || "").replace(/^@/, "").trim();
   if (!q) return null;
-  const f = await m.guild.members.search({ query: q, limit: 1 }).catch(() => null);
-  return f?.first() ?? null;
+  const limit = 10;
+  const found = await m.guild.members.search({ query: q, limit }).catch(() => null);
+  if (!found?.size) return null;
+  const matches = [...found.values()].filter(member =>
+    [member.user?.username, member.displayName, member.user?.globalName, member.user?.tag]
+      .some(name => name?.toLowerCase() === q.toLowerCase()));
+  if (matches.length === 1 && found.size < limit) return matches[0];
+  return !strict && !matches.length && found.size === 1 ? found.first() : null;
 }
-async function getUser(m, arg) {
+async function getUser(m, arg, options) {
   const id = idOf(arg);
   if (id) return client.users.fetch(id).catch(() => null);
-  return (await getMember(m, arg))?.user ?? null;
+  return (await getMember(m, arg, options))?.user ?? null;
 }
 function checkChannel(m, ch, need = ["ViewChannel", "SendMessages"]) {
   if (!ch) return "couldn't find that channel";
@@ -986,20 +992,33 @@ const fmtDur = (ms) => {
   return `${s}s`;
 };
 
+const ownerOverrides=new WeakSet();
+function noteOwnerOverride(m,command) {
+  if (ownerOverrides.has(m)) return;
+  ownerOverrides.add(m);
+  console.info("[owner bypass]",command,m.guild?.id ?? "dm",m.author.id);
+}
 function canAct(m, target) {
   if (target.id === m.author.id) return "you can't do that to yourself";
   if (target.id === m.guild.ownerId) return "you can't moderate the server owner.";
-  if (!isBotOwner(m.author.id) && m.author.id !== m.guild.ownerId && G(m.guild.id).immuneRoles.some((r) => target.roles.cache.has(r)))
-    return "that member has an immune role";
-  if (!isBotOwner(m.author.id) && m.author.id !== m.guild.ownerId && target.roles.highest.position >= m.member.roles.highest.position)
-    return "that member's role is equal to or higher than yours";
+  if(m.author.id===m.guild.ownerId)return null;
+  const owner=isBotOwner(m.author.id);
+  const immune=G(m.guild.id).immuneRoles.some(r=>target.roles.cache.has(r));
+  const position=m.member?.roles?.highest?.position;
+  const hierarchy=position==null || target.roles.highest.position>=position;
+  if(owner){
+    if(immune || hierarchy)noteOwnerOverride(m,cmdOf(m));
+    return null;
+  }
+  if(immune)return "that member has an immune role";
+  if(hierarchy)return "that member's role is equal to or higher than yours";
   return null;
 }
 
 async function record(m, type, user, reason, dur) {
   const g = G(m.guild.id);
   const id = ++g.caseSeq;
-  g.cases.push({ id, type, userId: user.id, modId: m.author.id, reason, at: Date.now(), ...(dur ? { dur } : {}) });
+  g.cases.push({ id, type, userId: user.id, modId: m.author.id, reason: ownerOverrides.has(m) ? reason+" (owner override)" : reason, at: Date.now(), ...(dur ? { dur } : {}) });
   save();
   if (g.modlog) {
     const ch = m.guild.channels.cache.get(g.modlog);
@@ -1012,12 +1031,8 @@ async function record(m, type, user, reason, dur) {
 }
 async function dmUser(m, user, verb, reason) {
   if (!G(m.guild.id).dmOnAction || typeof user.send !== "function") return;
-  // wait (max 1.5s) so the DM lands before a ban/kick removes the mutual server
-  await Promise.race([
-    user.send({ content: `You were **${verb}** in **${m.guild.name}**.\nReason: ${reason}`.slice(0, 2000),
-      flags: 4, allowedMentions: { parse: [] } }).catch(() => {}),
-    new Promise((r) => setTimeout(r, 1500)),
-  ]);
+  await user.send({ content: `You were **${verb}** in **${m.guild.name}**.\nReason: ${reason}`.slice(0, 2000),
+    flags: 4, allowedMentions: { parse: [] } });
 }
 async function dmWarning(m, user, id, reason, count) {
   if (!G(m.guild.id).dmOnAction || typeof user.send !== "function") return;
@@ -1296,15 +1311,17 @@ def("help", null, async (m, a, p) => {
 // ---- moderation
 def("ban", P.BanMembers, async (m, a, p) => {
   if (!a[0]) return usage(m, p, "ban <@user|id> [reason]");
-  const user = await getUser(m, a[0]);
-  if (!user) return err(m, "couldn't find that user");
+  const user = await getUser(m, a[0], {strict:true});
+  if (!user) return err(m, "use a user mention, id, or an exact unambiguous name");
   const reason = reasonOf(m, a, 1);
   if (!reason) return err(m, "a reason is required");
-  const mem = await m.guild.members.fetch(user.id).catch(() => null);
+  let mem;
+  try {mem=await m.guild.members.fetch({user:user.id,force:true});}
+  catch(error){if(Number(error.code)!==10007)return err(m,"couldn't verify the target member; no ban was issued");}
   if (mem) { const e = canAct(m, mem); if (e) return err(m, e); if (!mem.bannable) return err(m, "i can't ban that member"); }
-  await dmUser(m, user, "banned", reason);
   const done = await m.guild.members.ban(user.id, { reason: `${m.author.username}: ${reason}` }).catch(() => null);
   if (!done) return err(m, "failed to ban — check my role hierarchy");
+  void dmUser(m, user, "banned", reason).catch(e=>console.error("[moderation DM]",e.code||e.name));
   const id = await record(m, "ban", user, reason);
   (await caseReply(m, id, "ban", user, reason, { mem })) || ok(m, `banned **${user.username}** | ${reason} (case #${id})`);
 });
@@ -1322,35 +1339,35 @@ def("unban", P.BanMembers, async (m, a, p) => {
 });
 
 def("kick", P.KickMembers, async (m, a, p) => {
-  const mem = await getMember(m, a[0]);
+  const mem = await getMember(m, a[0], {strict:true});
   if (!mem) return usage(m, p, "kick <@user> [reason]");
   const e = canAct(m, mem); if (e) return err(m, e);
   const reason = reasonOf(m, a, 1);
   if (!reason) return err(m, "a reason is required");
-  await dmUser(m, mem.user, "kicked", reason);
   const done = await mem.kick(`${m.author.username}: ${reason}`).catch(() => null);
   if (!done) return err(m, "failed to kick — check my role hierarchy");
+  void dmUser(m, mem.user, "kicked", reason).catch(e=>console.error("[moderation DM]",e.code||e.name));
   const id = await record(m, "kick", mem.user, reason);
   (await caseReply(m, id, "kick", mem.user, reason, { mem })) || ok(m, `kicked **${mem.user.username}** | ${reason} (case #${id})`);
 });
 
 def("timeout", P.ModerateMembers, async (m, a, p) => {
-  const mem = await getMember(m, a[0]);
+  const mem = await getMember(m, a[0], {strict:true});
   const ms = dur(a[1], "m");
   if (!mem || !ms) return usage(m, p, "timeout <@user> <duration> [reason]");
   if (ms > 28 * 86400000) return err(m, "max timeout is 28d");
   const e = canAct(m, mem); if (e) return err(m, e);
   const reason = reasonOf(m, a, 2);
   if (!reason) return err(m, "a reason is required");
-  await dmUser(m, mem.user, `timed out for ${fmtDur(ms)}`, reason);
   const done = await mem.timeout(ms, `${m.author.username}: ${reason}`).catch(() => null);
   if (!done) return err(m, "failed to timeout — check my role hierarchy");
+  void dmUser(m, mem.user, `timed out for ${fmtDur(ms)}`, reason).catch(e=>console.error("[moderation DM]",e.code||e.name));
   const id = await record(m, "timeout", mem.user, reason, fmtDur(ms));
   (await caseReply(m, id, "timeout", mem.user, reason, { mem, dur: fmtDur(ms) })) || ok(m, `timed out **${mem.user.username}** for **${fmtDur(ms)}** | ${reason} (case #${id})`);
 });
 
 def("untimeout", P.ModerateMembers, async (m, a, p) => {
-  const mem = await getMember(m, a[0]);
+  const mem = await getMember(m, a[0], {strict:true});
   if (!mem) return usage(m, p, "untimeout <@user> [reason]");
   if (!mem.isCommunicationDisabled()) return err(m, `**${mem.user.username}** isn't timed out`);
   const reason = reasonOf(m, a, 1);
@@ -1364,8 +1381,8 @@ def("untimeout", P.ModerateMembers, async (m, a, p) => {
 
 def("warn", P.ModerateMembers, async (m, a, p) => {
   if (!a[0]) return usage(m, p, "warn <@user> [reason]");
-  const mem = await getMember(m, a[0]);
-  if (!mem) return err(m, "couldn't find that member");
+  const mem = await getMember(m, a[0], {strict:true});
+  if (!mem) return err(m, "use a member mention, id, or an exact unambiguous name");
   const e = canAct(m, mem); if (e) return err(m, e);
   const reason = reasonOf(m, a, 1);
   if (!reason) return err(m, "a reason is required");
@@ -1376,8 +1393,10 @@ def("warn", P.ModerateMembers, async (m, a, p) => {
 });
 
 def("warnings", null, async (m, a, p) => {
-  const user = a[0] ? await getUser(m, a[0]) : null;
+  const staff=hasMemberPermission(m,P.ModerateMembers);
+  const user = a[0] ? await getUser(m, a[0], {strict:true}) : staff ? null : m.author;
   if (a[0] && !user) return err(m, "couldn't find that user");
+  if (!staff && user.id !== m.author.id) return err(m,"you can only view your own warnings");
   const list = G(m.guild.id).cases.filter((c) => c.type === "warn" && (!user || c.userId === user.id)).sort((x, y) => y.id - x.id);
   if (!list.length) return say(m, user ? `**${user.username}** has no warnings` : "no warnings in this server");
   return say(m, await caseText(m, list, user ? `⚠️ warnings for **${user.username}**: ${list.length} total\n` : `⚠️ all warnings: ${list.length} total\n`, false));
@@ -1414,8 +1433,8 @@ def("delwarn", P.ManageGuild, async (m, a, p) => {
 });
 def("clearwarns", P.ManageGuild, async (m, a, p) => {
   if (!a[0]) return usage(m, p, "clearwarns <@user>");
-  const user = await getUser(m, a[0]);
-  if (!user) return err(m, "couldn't find that user");
+  const user = await getUser(m, a[0], {strict:true});
+  if (!user) return err(m, "use a user mention, id, or an exact unambiguous name");
   const g = G(m.guild.id), kept = g.cases.filter((c) => c.type !== "warn" || c.userId !== user.id);
   const n = g.cases.length - kept.length;
   if (!n) return info(m, `${user.username} has no warnings`);
@@ -1836,42 +1855,83 @@ def(["modconfig", "modset", "modsetup"], P.ManageGuild, async (m, a, p) => {
 });
 
 // ---- channel control
-const everyone = (m) => m.guild.roles.everyone;
-const chanEdit = (ch, role, perms, reason) => ch.permissionOverwrites?.edit(role, perms, reason ? { reason } : undefined).then(() => true).catch(() => false);
-const textChannels = (m) => m.guild.channels.cache.filter((c) => c.type === ChannelType.GuildText);
-
-def("lock", P.ManageChannels, async (m, a) => {
-  const target = getChannel(m, a[0]), ch = target || m.channel;
-  if (!target && (/^#|^<#/.test(a[0] || "") || /^\d{15,25}$/.test(a[0] || ""))) return err(m, "couldn't find that channel");
-  const reason = a.slice(target ? 1 : 0).join(" ") || "no reason provided";
-  if (!(await chanEdit(ch, everyone(m), { SendMessages: false }, reason))) return err(m, `i can't edit ${ch} — check my permissions`);
-  ok(m, `locked ${ch} | ${reason}`);
-});
-def("unlock", P.ManageChannels, async (m, a) => {
-  const ch = a[0] ? getChannel(m, a[0]) : m.channel;
-  if (!ch) return err(m, "couldn't find that channel");
-  if (!(await chanEdit(ch, everyone(m), { SendMessages: null }))) return err(m, `i can't edit ${ch} — check my permissions`);
-  ok(m, `unlocked ${ch}`);
-});
-def("hide", P.ManageChannels, async (m, a) => {
-  const ch = a[0] ? getChannel(m, a[0]) : m.channel;
-  if (!ch) return err(m, "couldn't find that channel");
-  if (!(await chanEdit(ch, everyone(m), { ViewChannel: false }))) return err(m, `i can't edit ${ch} — check my permissions`);
-  ok(m, `hidden ${ch}`);
-});
-def("unhide", P.ManageChannels, async (m, a) => {
-  const ch = a[0] ? getChannel(m, a[0]) : m.channel;
-  if (!ch) return err(m, "couldn't find that channel");
-  if (!(await chanEdit(ch, everyone(m), { ViewChannel: null }))) return err(m, `i can't edit ${ch} — check my permissions`);
-  ok(m, `unhidden ${ch}`);
-});
-def("lockdown", P.Administrator, async (m, a) => {
-  const off = (a[0] || "").toLowerCase() === "off";
-  const chans = textChannels(m);
-  let n = 0;
-  for (const ch of chans.values()) if (await chanEdit(ch, everyone(m), { SendMessages: off ? null : false })) n++;
-  ok(m, `${off ? "unlocked" : "locked"} **${n}** / ${chans.size} channels`);
-});
+const {lockPermissions,protect:protectChannel,restore:restoreChannel}=require("./channel-protection");
+const channelJobs=new Map(), lockdownConfirmations=new Map();
+function channelJob(id, action) {
+  const job=(channelJobs.get(id)||Promise.resolve()).catch(()=>{}).then(action);
+  channelJobs.set(id,job);
+  return job.finally(()=>{if(channelJobs.get(id)===job)channelJobs.delete(id);});
+}
+const persistProtection=()=>{save();return durable();};
+async function freshProtectionChannel(guild,channel) {
+  return guild.channels.fetch ? guild.channels.fetch(channel.id,{force:true}) : guild.channels.cache.get(channel.id) ?? channel;
+}
+function logChannelChange(m,label,details) {
+  const ch=m.guild.channels.cache.get(G(m.guild.id).modlog);
+  void ch?.send({content:`${label} · <@${m.author.id}> · ${details}`,allowedMentions:{parse:[]}}).catch(()=>{});
+}
+async function channelProtection(m,a,hide,remove) {
+  const target=getChannel(m,a[0]);
+  if ((remove || hide || /^#|^<#/.test(a[0] || "") || /^\d{15,25}$/.test(a[0] || "")) && a[0] && !target)
+    return err(m,"couldn't find that channel");
+  const selected=target || m.channel;
+  return channelJob(m.guild.id,async()=>{
+    const g=G(m.guild.id), records=hide?g.channelHides:g.channelLocks;
+    const ch=await freshProtectionChannel(m.guild,selected).catch(()=>null);
+    if (!ch) return err(m,"couldn't verify the channel permissions");
+    const role=m.guild.roles.everyone, reason=a.slice(target?1:0).join(" ").slice(0,400) || "no reason provided";
+    const flags=hide?["ViewChannel"]:lockPermissions(ch);
+    const result=remove ? await restoreChannel(ch,role,records,ch.id,"manual",persistProtection)
+      : await protectChannel(ch,role,records,ch.id,flags,"manual",persistProtection,reason);
+    if (result==="missing" || result==="busy") return err(m,"no saved permissions for this action; use lockdown off for a server lockdown, or check the channel settings");
+    if (result==="failed") return err(m,"couldn't update the channel permissions; check my permissions");
+    const label=remove?(hide?"unhidden":"unlocked"):(hide?"hidden":"locked");
+    if(result!=="already")logChannelChange(m,label,`<#${ch.id}> · ${reason}`);
+    return ok(m,`${label} <#${ch.id}>${result==="skipped"?" · kept permissions changed since the lock":""}`);
+  });
+}
+for(const [name,hide,remove] of [["lock",false,false],["unlock",false,true],["hide",true,false],["unhide",true,true]]) {
+  def(name,P.ManageChannels,(m,a)=>channelProtection(m,a,hide,remove));
+}
+def("lockdown", P.Administrator, async (m, a) => channelJob(m.guild.id,async()=>{
+  const g=G(m.guild.id), role=m.guild.roles.everyone;
+  const active=Object.entries(g.channelLocks).filter(([,r])=>r.scope==="lockdown");
+  const channels=[...m.guild.channels.cache.values()].filter(ch=>lockPermissions(ch).length && !g.channelLocks[ch.id]);
+  const mode=a[0]?.toLowerCase();
+  if (!mode || mode==="on") {
+    if (active.length) return info(m,"a lockdown is active; use \`,lockdown off\`");
+    lockdownConfirmations.set(m.guild.id,{user:m.author.id,until:Date.now()+60000,ids:channels.map(ch=>ch.id).sort().join(",")});
+    return say(m,`this will lock ${channels.length} text, forum and voice channels. run \`,lockdown confirm\` within 60 seconds.`);
+  }
+  if (mode==="off") {
+    lockdownConfirmations.delete(m.guild.id);
+    let restored=0,skipped=0,failed=0;
+    for (const [id] of active) {
+      if (draining) break;
+      const ch=await freshProtectionChannel(m.guild,{id}).catch(()=>null);
+      const result=await restoreChannel(ch,role,g.channelLocks,id,"lockdown",persistProtection);
+      if(result==="restored")restored++;
+      else if(result==="skipped")skipped++;
+      else failed++;
+    }
+    if (active.length) logChannelChange(m,"lockdown off",`${restored} restored, ${skipped} edited, ${failed} pending`);
+    return ok(m,`lockdown: ${restored} restored, ${skipped} kept manual edits, ${failed} pending retry`);
+  }
+  const saved=lockdownConfirmations.get(m.guild.id);
+  if (mode!=="confirm" || !saved || saved.user!==m.author.id || saved.until<=Date.now() ||
+      active.length || saved.ids!==channels.map(ch=>ch.id).sort().join(",")) return err(m,"run lockdown again to preview and confirm");
+  lockdownConfirmations.delete(m.guild.id);
+  let applied=0,failed=0;
+  const reason=a.slice(1).join(" ").slice(0,400) || "server lockdown";
+  for (const selected of channels) {
+    if (draining) break;
+    const ch=await freshProtectionChannel(m.guild,selected).catch(()=>null);
+    if(ch && await protectChannel(ch,role,g.channelLocks,ch.id,lockPermissions(ch),"lockdown",persistProtection,reason)==="applied")applied++;
+    else failed++;
+  }
+  logChannelChange(m,"lockdown",`${applied} locked, ${failed} failed · ${reason}`);
+  return ok(m,`locked ${applied} / ${channels.length} channels · ${failed} failed`);
+}));
 def("slowmode", P.ManageChannels, async (m, a, p) => {
   if (!a[0]) return usage(m, p, "slowmode <seconds|duration|off>");
   const ms = a[0].toLowerCase() === "off" ? 0 : dur(a[0], "s");
@@ -1995,7 +2055,7 @@ def(["leveling", "levelling"], P.ManageGuild, async (m, a, p) => {
   const g = G(m.guild.id);
   const v = (a[0] || "").toLowerCase();
   if(v==="history"||v==="undo"){
-    const mem=await getMember(m,a[1]);if(!mem)return usage(m,p,"levelling "+v+" <member>");
+    const mem=await getMember(m,a[1],{strict:v==="undo"});if(!mem)return usage(m,p,"levelling "+v+" <@member|id>");
     const gid=m.guild.id,uid=mem.id,rows=()=> (db.xpLedger||[]).filter(e=>e.guild_id===gid&&e.user_id===uid).reverse();
     if(v==="history"){
       const entries=postgres?await postgres.history(gid,uid):rows().slice(0,10);
@@ -2390,7 +2450,7 @@ def("lbread", P.ManageGuild, async (m, a, p) => {
 });
 
 def("addxp", P.ManageGuild, async (m, a, p) => {
-  const mem = await getMember(m, a[0]);
+  const mem = await getMember(m, a[0], {strict:true});
   const amt = /^-?\d+$/.test(a[1]) ? Number(a[1]) : NaN;
   if (!mem || isNaN(amt)) return usage(m, p, "addxp <@user> <amount>");
   if (Math.abs(amt) > 10_000_000) return err(m, "that amount is too big (max 10,000,000)");
@@ -2410,7 +2470,7 @@ def("addxp", P.ManageGuild, async (m, a, p) => {
   });
 });
 def("setlevel", P.ManageGuild, async (m, a, p) => {
-  const mem = await getMember(m, a[0]);
+  const mem = await getMember(m, a[0], {strict:true});
   const lvl = /^\d+$/.test(a[1]) ? Number(a[1]) : NaN;
   if (!mem || isNaN(lvl) || lvl < 0) return usage(m, p, "setlevel <@user> <level>");
   if (lvl > 1000) return err(m, "max level is 1000");
@@ -2425,23 +2485,57 @@ def("setlevel", P.ManageGuild, async (m, a, p) => {
     return ok(m,`${mem} is now **level ${lvl}** with 0 xp.${failed ? " Some roles could not be updated; I’ll retry on their next XP gain." : ""}`);
   });
 });
-def("resetxp", P.ManageGuild, async (m, a, p) => {
-  const g=G(m.guild.id);
-  if ((a[0] || "").toLowerCase() === "all") {
-    const ids=await withXpGuild(m.guild.id,async()=>{const ids=Object.keys(g.xp);await commitXp(m.guild.id,g,{},{source:"resetxp",actor:m.author.id});return ids;});
-    for(const id of ids) await withRewardMember(m.guild.id,id,async()=>{
-      const mem=m.guild.members.cache.get(id);if(!mem)return;
-      const total=xpTotal(g.xp[id]?.total ?? 0);
-      await applyRewards(mem,g,progression(g).levelOf(total ?? 0).level,true);
+const resetConfirmations=new Map();
+async function sendResetBackup(m,g) {
+  const files=await inspectionAttachments({guilds:{[m.guild.id]:g}});
+  let timer;
+  try {
+    await Promise.race([
+      (async()=>{
+        for(const file of files) await m.author.send({files:[file],allowedMentions:{parse:[]}});
+      })(),
+      new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error("reset backup timed out")),10000);}),
+    ]);
+  } finally { clearTimeout(timer); }
+}
+function cleanupPatch(g,ids) {
+  const pendingRewardCleanup={...g.pendingRewardCleanup};
+  if (Object.keys(g.levelRewards).length)
+    for(const id of ids) pendingRewardCleanup[id]=true;
+  return {pendingRewardCleanup};
+}
+def("resetxp", P.ManageGuild, async (m,a,p)=>{
+  const gid=m.guild.id, g=G(gid), meta={source:"resetxp",actor:m.author.id};
+  if(a[0]?.toLowerCase()==="all"){
+    if(a.length===1){
+      const code=require("node:crypto").randomBytes(3).toString("hex");
+      resetConfirmations.set(gid,{code,user:m.author.id,until:Date.now()+60000});
+      return say(m,`this erases ${Object.keys(g.xp).length} XP records. run \`${p}resetxp all confirm ${code}\` within 60 seconds. i will DM you a backup first.`);
+    }
+    const token=resetConfirmations.get(gid);
+    if(a.length!==3 || a[1]!=="confirm" || token?.user!==m.author.id || token.code!==a[2] || token.until<=Date.now())
+      return err(m,"invalid confirmation; run resetxp all again for a new code");
+    resetConfirmations.delete(gid);
+    const count=await withXpGuild(gid,async()=>{
+      const ids=Object.keys(g.xp);
+      if (!ids.length) return 0;
+      try {await sendResetBackup(m,g);}
+      catch {return null;}
+      await commitXp(gid,g,{},meta,cleanupPatch(g,ids));
+      return ids.length;
     });
-    return ok(m,"reset xp for the whole server");
+    if(count===null)return err(m,"couldn't send the backup by DM; no XP was reset");
+    void reconcileRewards(m.guild).catch(e=>console.error("[reset reward cleanup]",e.code||e.name));
+    return ok(m,`reset xp for ${count} members · ${Object.keys(g.pendingRewardCleanup).length} role checks pending`);
   }
-  const mem=await getMember(m,a[0]);if(!mem)return usage(m,p,"resetxp <@user | all>");
-  return withRewardMember(m.guild.id,mem.id,async()=>{
-    await withXpGuild(m.guild.id,async()=>{const next={...g.xp};delete next[mem.id];await commitXp(m.guild.id,g,next,{source:"resetxp",actor:m.author.id});});
-    await applyRewards(mem,g,0,true);
-    return ok(m,`reset xp for **${mem.user.username}**`);
-  });
+  const mem=await getMember(m,a[0],{strict:true});
+  if(!mem)return usage(m,p,"resetxp <@user | all>");
+  await withRewardMember(gid,mem.id,()=>withXpGuild(gid,async()=>{
+    const next={...g.xp};delete next[mem.id];
+    await commitXp(gid,g,next,meta,cleanupPatch(g,[mem.id]));
+  }));
+  await reconcileRewardMember(m.guild,mem.id,mem);
+  return ok(m,`reset xp for **${mem.user.username}** (${mem.id})${g.pendingRewardCleanup[mem.id]?" · role cleanup pending retry":""}`);
 });
 
 // ---- safety
@@ -2583,19 +2677,10 @@ async function inspectionAttachments(state) {
   ));
 }
 
-let ownerLookup;
-async function databaseOwner(app) {
-  if (process.env.BOT_OWNER_ID) return process.env.BOT_OWNER_ID;
-  const ownerId = (value) => value?.owner?.ownerId || value?.owner?.id;
-  if (ownerId(app) || !app?.fetch) return ownerId(app);
-  ownerLookup ??= app.fetch().then(ownerId).catch(() => null).finally(() => { ownerLookup = null; });
-  return ownerLookup;
-}
-
 def("db", null, async (m, args, prefix) => {
-  const owner = isBotOwner(m.author.id) ? m.author.id : await databaseOwner(m.client?.application ?? client.application);
-  if (!owner) return say(m, "Couldn't verify the bot owner. Set BOT_OWNER_ID on the bot service and try again.");
-  if (!owner || m.author.id !== owner) return say(m, "Only the bot owner can use this command.");
+  const app=m.client?.application ?? client.application;
+  if (!isBotOwner(m.author.id,app) && !isBotOwner(m.author.id,await resolveOwnerApplication(app)))
+    return say(m, "Only the bot owner can use this command.");
   const action = args[0]?.toLowerCase();
   if (args.length !== 1 || !["export", "read"].includes(action)) {
     return say(m, `Use \`${prefix}db export\` or \`${prefix}db read\`. Use DMs to inspect an attached backup privately.`);
@@ -3269,11 +3354,15 @@ async function setBotProfile(m, field, value) {
 async function attachmentDataUri(m, a) {
   const url = m.attachments.first()?.url || (/^https?:\/\//.test(a[0] || "") ? a[0] : null);
   if (!url) return null;
-  const res = await fetch(url).catch(() => null);
-  if (!res || !res.ok) return null;
-  const type = res.headers.get("content-type") || "image/png";
-  if (!/^image\/(png|jpe?g|gif|webp)/.test(type)) return null;
-  return `data:${type.split(";")[0]};base64,${Buffer.from(await res.arrayBuffer()).toString("base64")}`;
+  try {
+    const data = await discordAttachment(url, 8 * 1024 * 1024);
+    const ascii=(from,to)=>data.toString("ascii",from,to);
+    const type = data.subarray(0,8).equals(Buffer.from("89504e470d0a1a0a","hex")) ? "png"
+      : data.subarray(0,3).equals(Buffer.from("ffd8ff","hex")) ? "jpeg"
+      : ["GIF87a","GIF89a"].includes(ascii(0,6)) ? "gif"
+      : ascii(0,4)==="RIFF" && ascii(8,12)==="WEBP" ? "webp" : null;
+    return type ? `data:image/${type};base64,${data.toString("base64")}` : null;
+  } catch { return null; }
 }
 for (const [cmd, field, label] of [["setbotpfp", "avatar", "avatar"], ["setbotbanner", "banner", "banner"]]) {
   def(cmd, P.ManageGuild, async (m, a, p) => {
@@ -3371,6 +3460,18 @@ const rewardRuns=new Map();
 async function reconcileRewardMember(guild,id,member,rejoin=false) {
   return withRewardMember(guild.id,id,async()=>{
     const g=G(guild.id), xp=g.xp[id];
+    if(g.pendingRewardCleanup[id]){
+      try {
+        // Fetch even uncached members. Only a verified departure clears a pending check.
+        member ??= await freshBoostMember(guild,id);
+        if(member && !member.user?.bot){
+          const total=xpTotal(g.xp[id]?.total ?? 0);
+          if(total===null || (await applyRewards(member,g,progression(g).levelOf(total).level,true)).failed) return;
+        }
+        await withXpGuild(guild.id,async()=>{delete g.pendingRewardCleanup[id];save();});
+      }catch(e){console.error("[reset reward cleanup]",e.code||e.name);}
+      return;
+    }
     if(!xp || (!rejoin && (xp.leftAt || xp.retryAt>Date.now())) || !Object.keys(g.levelRewards).length) return;
     try {
       member ??= guild.members.cache.get(id) || await freshBoostMember(guild,id);
@@ -3397,9 +3498,9 @@ async function reconcileRewardMember(guild,id,member,rejoin=false) {
 function reconcileRewards(guild){
   if(draining)return Promise.resolve();
   if(rewardRuns.has(guild.id))return rewardRuns.get(guild.id);
-  const g=G(guild.id);if(!Object.keys(g.levelRewards).length)return Promise.resolve();
+  const g=G(guild.id);if(!Object.keys(g.levelRewards).length && !Object.keys(g.pendingRewardCleanup).length)return Promise.resolve();
   const job=(async()=>{
-    const ids=Object.keys(g.xp);
+    const ids=[...new Set([...Object.keys(g.pendingRewardCleanup),...Object.keys(g.xp)])];
     for(let i=0;i<ids.length && !draining;i++){
       await reconcileRewardMember(guild,ids[i]);
       if(i%25===24)await new Promise(r=>setTimeout(r,250));
@@ -3411,6 +3512,7 @@ const rewardTick=()=>Promise.allSettled([...client.guilds.cache.values()].filter
 client.on("roleUpdate",(_,role)=>{if(role.guild)reconcileRewards(role.guild).catch(()=>{});});
 client.on("roleDelete",role=>{if(role.guild)reconcileRewards(role.guild).catch(()=>{});});
 client.once(Events.ClientReady, () => {
+  void resolveOwnerApplication();
   void removeSlashCommands(client,e=>console.error("[slash cleanup]",e.code||e.name));
   console.log(`logged in as ${client.user.tag}`);
   const tick = () => runAutoBoosters().catch((e) => console.error("[booster autosweep]", e.code || e.name));
@@ -3620,7 +3722,10 @@ client.on("messageCreate", async (m) => {
     const c = cmds.get(name);
     if (!c) return;
     if (HIDDEN_CMDS.has(c.name) && !isBotOwner(m.author.id)) return;   // hidden commands: act as if they don't exist
-    if (c.perm && !hasMemberPermission(m, c.perm)) return err(m, "missing permissions");
+    if (c.perm && !m.member?.permissions?.has(c.perm)) {
+      if (!isBotOwner(m.author.id)) return err(m,"missing permissions");
+      noteOwnerOverride(m,c.name);
+    }
     try { await c.fn(m, args, g.prefix); } catch (e) { console.error(`[${name}]`, e.code||e.name); await err(m, "something went wrong running that command."); }
     return;
   }
