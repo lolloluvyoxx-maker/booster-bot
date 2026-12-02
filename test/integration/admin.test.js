@@ -328,7 +328,7 @@ test("Booster removes perks when a booster leaves and reports the result as a co
 });
 
 test("sweeps check fresh membership and kick only ineligible perk members", async (t) => {
-  const f = fixture(), perk = fixture(), grants = [], revokes = [], kicks = [];
+  const f = fixture(), perk = fixture(), grants = [], revokes = [], kicks = [], logs = [];
   const absent = "100000000000000010", changed = "100000000000000011", exempt = "100000000000000012";
   const boost = "2026-11-01T00:00:00.000Z";
   const makeRow = (id, roles, premium_since = null) => ({ user: { id }, roles, premium_since });
@@ -374,7 +374,7 @@ test("sweeps check fresh membership and kick only ineligible perk members", asyn
   const { runAutoBoosters } = require("../../index");
 
   f.msg.client = service;
-  f.cfg.booster.logChannel=CHAN; f.guild.channels.cache.set(CHAN,{isSendable:()=>true,permissionsFor:()=>({has:()=>true}),send:async()=>{}});
+  f.cfg.booster.logChannel=CHAN; f.guild.channels.cache.set(CHAN,{isSendable:()=>true,permissionsFor:()=>({has:()=>true}),send:async(p)=>logs.push(p)});
   f.guild.memberCount = mainRows.length;
   perk.guild.memberCount = perkRows.length;
   f.guild.roles.fetch=async()=>f.guild.roles.cache;
@@ -396,6 +396,7 @@ test("sweeps check fresh membership and kick only ineligible perk members", asyn
   perk.guild.memberCount = perkRows.length;
   await f.run("booster","sweep","confirm"); assert.deepEqual(kicks,[NINA,absent]);
   assert.equal(f.cfg.boosterState.audit.filter(e=>e.status==="kicked").length,2);
+  assert.deepEqual(logs.filter(p=>p.content?.includes(" was kicked ")).map(p=>p.content.match(/<@(\d+)>/)[1]), [NINA,absent]);
   await f.run("booster","autosweep","off");
   assert.equal(f.cfg.booster.autoKick,false);
 });
@@ -1360,4 +1361,53 @@ test("booster sweep reports whether setup or the perks scan failed and issues no
   assert.match(await run(), /scan timed out/i);
   scenario = "incomplete";
   assert.match(await run(), /member roster was incomplete/i);
+});
+
+
+test("booster exempt accepts uncached role IDs and scopes them to the right server", async (t) => {
+  const f = fixture(), perk = fixture(), b = f.cfg.booster;
+  f.msg.client = client;
+  b.perksGuildId = perk.guild.id;
+  client.guilds.cache.set(perk.guild.id, perk.guild);
+  t.after(() => client.guilds.cache.delete(perk.guild.id));
+  const unknown = () => Object.assign(new Error("Unknown Role"), { code: 10011 });
+  f.guild.roles.fetch = async id => { if (id === ROLE) return { id, name: "Main VIP" }; throw unknown(); };
+  perk.guild.roles.fetch = async id => { if (id === CHAN) return { id, name: "Perks VIP" }; throw unknown(); };
+  await f.run("booster", "exempt", ROLE);
+  await f.run("booster", "exempt", "add", `<@&${CHAN}>`);
+  await f.run("booster", "exempt", "add", OTHER);
+  assert.deepEqual(b.exemptRoles, [ROLE]);
+  assert.deepEqual(b.perksExemptRoles, [CHAN]);
+  await f.run("booster", "exempt", "remove", CHAN);
+  assert.deepEqual(b.perksExemptRoles, []);
+
+  const previous = b.perksGuildId;
+  await f.run("booster", "perks");
+  assert.equal(b.perksGuildId, previous);
+  assert.ok(f.replies.at(-1).files?.length);
+});
+
+test("boost loss sends the configured template, removes access, logs and deduplicates", async (t) => {
+  const f = fixture(), perk = fixture(), member = f.members.get(NINA);
+  const messages = [], log = [];
+  member.client = client;
+  member.premiumSince = null;
+  member.send = async (p) => messages.push(p);
+  client.guilds.cache.set(perk.guild.id, perk.guild);
+  t.after(() => client.guilds.cache.delete(perk.guild.id));
+  perk.guild.roles.cache.set(ROLE, { editable: true, permissions: { has: () => false } });
+  const target = perk.members.get(NINA);
+  target.roles.cache.set(ROLE, {});
+  target.roles.remove = async id => target.roles.cache.delete(id);
+  target.kick = async () => assert.fail("the event cannot bypass the sweep grace");
+  perk.guild.members.fetch = async () => target;
+  f.guild.channels.cache.set(CHAN, { send: async p => log.push(p) });
+  Object.assign(f.cfg.booster, { enabled: true, logChannel: CHAN, perksGuildId: perk.guild.id, perksRoleId: ROLE, accessBinding: perk.guild.id + ":" + ROLE });
+  await f.run("booster", "dm", "on");
+  await f.run("booster", "unboostmsg", "{USER}", "stopped", "boosting", "{server}", "({Guild})");
+  const update = client.listeners("guildMemberUpdate")[0];
+  for (let i=0; i<2; i++) await update({ ...member, premiumSince: new Date() }, member);
+  assert.deepEqual(messages.map(m=>m.content), [`<@${NINA}> stopped boosting Orbit (Orbit)`]);
+  assert.equal(target.roles.cache.has(ROLE), false);
+  assert.equal(log.length, 1);
 });

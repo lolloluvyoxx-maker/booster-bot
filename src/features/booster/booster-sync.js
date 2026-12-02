@@ -64,6 +64,7 @@ async function guardedSweep({
   persist,
   alert,
   notify,
+  onKick,
   dry,
   now = Date.now(),
   graceMs,
@@ -157,6 +158,7 @@ async function guardedSweep({
     }
     delete state.pending[id];
     await persist();
+    if (entry.status === "kicked") await onKick?.(id);
   }
   return result;
 }
