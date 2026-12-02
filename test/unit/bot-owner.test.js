@@ -1,5 +1,5 @@
 const {test}=require("node:test"), assert=require("node:assert/strict");
-const {ownerAccess}=require("../bot-owner");
+const {ownerAccess}=require("../../src/discord/bot-owner");
 
 test("ownership fails closed, checks the application and respects explicit overrides",async t=>{
   const appOwner="100000000000000001", configured="100000000000000002";

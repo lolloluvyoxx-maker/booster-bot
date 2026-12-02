@@ -14,7 +14,7 @@ fs.writeFileSync(bannerFile, src.toBuffer("image/png"));
 const redBannerFile = path.join(dir, "red-banner.png");
 sx.fillStyle = "#ed3363"; sx.fillRect(0, 0, 640, 180);
 fs.writeFileSync(redBannerFile, src.toBuffer("image/png"));
-const { cmds, G, runPingOnJoin } = require("../index");
+const { cmds, G, runPingOnJoin } = require("../../index");
 after(() => fs.rmSync(dir, { recursive: true, force: true }));
 const guildId = "100000000000000011";
 const channelId = "100000000000000012";

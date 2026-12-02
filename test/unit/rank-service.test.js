@@ -1,6 +1,6 @@
 const { test } = require("node:test"),
   assert = require("node:assert/strict");
-const { renderLimited } = require("../rank-service");
+const { renderLimited } = require("../../src/features/leveling/rank-service");
 test("busy renderers fail promptly and always release slots after failure", async () => {
   let finish;
   const gate = new Promise((r) => (finish = r));

@@ -1,6 +1,6 @@
 const { test } = require("node:test"),
   assert = require("node:assert/strict");
-const { guardedSweep } = require("../booster-sync");
+const { guardedSweep } = require("../../src/features/booster/booster-sync");
 test("grace survives repeated scans, reboost cancels, uncertain preflight makes zero kicks", async () => {
   let kicks = 0,
     now = 1000;

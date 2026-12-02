@@ -4,13 +4,13 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { ChannelType, Collection, PermissionFlagsBits: P } = require("discord.js");
-const { readLevelHistory } = require("../level-history");
-const { syncLevelRoles } = require("../level-sync");
+const { readLevelHistory } = require("../../src/features/leveling/level-history");
+const { syncLevelRoles } = require("../../src/features/leveling/level-sync");
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "djk-sync-"));
 process.env.CONFIG_PATH = path.join(dir, "config.json");
 after(() => fs.rmSync(dir, { recursive: true, force: true }));
-const { client, cumulative, G, levelOf } = require("../index");
+const { client, cumulative, G, levelOf } = require("../../index");
 
 const DJK = "100000000000000001", OTHER = "100000000000000002", GUILD = "100000000000000003", CHAN = "100000000000000004";
 const A = "200000000000000001", B = "200000000000000002", C = "200000000000000003", LEFT = "200000000000000004";

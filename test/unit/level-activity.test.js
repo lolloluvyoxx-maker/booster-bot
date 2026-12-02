@@ -1,8 +1,8 @@
 const {test}=require("node:test");
 const assert=require("node:assert/strict");
-const {createActivity}=require("../level-activity");
-const {policy,assess}=require("../levelling");
-const {parseCurve,progression}=require("../level-progression");
+const {createActivity}=require("../../src/features/leveling/level-activity");
+const {policy,assess}=require("../../src/features/leveling/levelling");
+const {parseCurve,progression}=require("../../src/features/leveling/level-progression");
 
 test("all three curves round each target level before summing, with stable boundaries",()=>{
   for(const [name,raw] of Object.entries({

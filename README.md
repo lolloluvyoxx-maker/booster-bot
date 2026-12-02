@@ -1,6 +1,27 @@
 <!-- coderabbit-ai-generated:v1 -->
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:99dd9483974225564861e15089f14410ea116a55ad8765cd5e37c62b4fd4231d -->
+
 # XX Bot
+
+## ✦ Repository guide
+
+| Path | What lives here |
+| --- | --- |
+| [`index.js`](index.js) | Stable entry point for `npm start` and Railway |
+| [`src/bot.js`](src/bot.js) | Bot startup, event handlers, and command registration |
+| [`src/features/`](src/features/) | Booster perks, leveling, moderation, and music |
+| [`src/discord/`](src/discord/) | Owner access and command registration helpers |
+| [`src/storage/`](src/storage/) and [`sql/`](sql/) | PostgreSQL store, schema, and rollback scripts |
+| [`src/shared/`](src/shared/) | Parsers shared by multiple features |
+| [`assets/fonts/`](assets/fonts/) | Bundled Poppins fonts and their license |
+| [`test/unit/`](test/unit/) and [`test/integration/`](test/integration/) | Module checks, bot scenarios, and PostgreSQL tests |
+
+The default local data file is still `config.json` at the repository root. `CONFIG_PATH` and `DATABASE_URL` still work as before. Optional custom font files can still go in a root `fonts/` directory.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Music
 
@@ -295,7 +316,13 @@ Imported progress uses the server's existing XP curve, while organic XP keeps it
 
 <!-- coderabbit-ai-generated-section:v1:5fc940cac960c736ceb698faeed41f87988866b16b2625854ab04dde5e20a2ba -->
 
-Before deploying, run `npm ci && npm test` with `TEST_DATABASE_URL` set to a disposable PostgreSQL database whose test user can create schemas. The same suite runs in GitHub Actions with PostgreSQL and FFmpeg. On GitHub, select **Node and PostgreSQL tests** as a required status check for the protected branch. In the target Discord server, run `,levelling doctor` after deployment and before enabling XP on a new server. Fonts: [Poppins OFL](licenses/Poppins-OFL.txt); application code: [LICENSE](LICENSE).
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:1e13f3a858de825059226abc7a75f6162e02131ce0ab63348ece90b700c22c3a -->
+
+Before deploying, run `npm ci && npm test` with `TEST_DATABASE_URL` set to a disposable PostgreSQL database whose test user can create schemas. The same suite runs in GitHub Actions with PostgreSQL and FFmpeg. On GitHub, select **Node and PostgreSQL tests** as a required status check for the protected branch. In the target Discord server, run `,levelling doctor` after deployment and before enabling XP on a new server. Fonts: [Poppins OFL](assets/fonts/Poppins-OFL.txt); application code: [LICENSE](LICENSE).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 

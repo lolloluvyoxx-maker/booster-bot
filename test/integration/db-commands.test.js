@@ -21,7 +21,7 @@ const state = {
 };
 const original = JSON.stringify(state);
 fs.writeFileSync(process.env.CONFIG_PATH, original);
-const { client, G } = require("../index");
+const { client, G } = require("../../index");
 const dispatch = client.listeners("messageCreate")[0];
 
 function fixture() {
