@@ -71,7 +71,7 @@ async function audioResource(track, signal, volume, onFailure) {
   return resource;
 }
 
-function registerMusic(client, { def, card, err, usage }) {
+function registerMusic(client, { def, card, err, usage, isBotOwner = () => false }) {
   const allowedHosts = new Set((process.env.MUSIC_AUDIO_HOSTS || "").toLowerCase().split(",").map((host) => host.trim()).filter(Boolean));
   const sessions = new Map();
   const show = (m, title, blocks, subtitle, mode) => card(m, {
@@ -143,7 +143,7 @@ function registerMusic(client, { def, card, err, usage }) {
       selfDeaf: true,
     });
     const player = createAudioPlayer({ behaviors: { maxMissedFrames: MAX_MISSED_FRAMES } });
-    const s = { id: m.guild.id, voice, player, queue: [], current: null, volume: 75, loop: "off" };
+    const s = { id: m.guild.id, voice, player, queue: [], current: null, volume: 75, loop: "off", textChannel: m.channel };
     sessions.set(s.id, s);
     voice.subscribe(player);
     player.on("error", (error) => {
@@ -180,7 +180,12 @@ function registerMusic(client, { def, card, err, usage }) {
   client.on("voiceStateUpdate", (old, next) => {
     const s = sessions.get(next.guild.id);
     if (!s) return;
-    if (next.id === client.user.id && old.channelId && !next.channelId) return close(s);
+    if (next.id === client.user?.id && old.channelId && !next.channelId) {
+      close(s);
+      s.textChannel?.send?.({ embeds: [{ color: 0xdc3030, description: "I have been kicked from the voice channel 🙁" }],
+        allowedMentions: { parse: [] } }).catch(() => {});
+      return;
+    }
     const id = s.voice.joinConfig.channelId;
     if (!id || (old.channelId !== id && next.channelId !== id)) return;
     const channel = next.guild.channels.cache.get(id);
@@ -303,8 +308,8 @@ function registerMusic(client, { def, card, err, usage }) {
   for (const [name, handler] of Object.entries(handlers)) {
     def(name, null, (m, a, p) => {
       let s = sessions.get(m.guild.id);
-      const channel = m.member?.voice.channel;
-      if (!readOnly.has(name)) {
+      const channel = m.member?.voice?.channel;
+      if (!readOnly.has(name) && !(s && isBotOwner(m.author.id))) {
         if (channel?.type !== ChannelType.GuildVoice) return err(m, "join a regular voice channel first");
         if (s && s.voice.joinConfig.channelId !== channel.id) return err(m, "join my voice channel to use this control");
       }
