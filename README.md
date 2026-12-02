@@ -36,7 +36,13 @@ On Railway, add a PostgreSQL service and set `DATABASE_URL` on the **bot service
 
 <!-- coderabbit-ai-generated-section:v1:715175f63a52bb42f4407a918783a013258e2b744bbd518dfb648a7abea439da -->
 
-Owner commands use the Discord application owner or team owner. Set `BOT_OWNER_ID` to explicitly override that with one Discord user ID or a comma-separated list. There is no built-in fallback account. The commands are unlisted and work in DM with the comma prefix. `,db export` sends all bot data across all guilds, including AFK entries and extra persisted fields. It compresses large exports and sends numbered parts if needed. `,db read` sends a private summary, an XP spreadsheet with member IDs, totals and calculated levels, and a JSON copy of all fields. It reads the live database or a backup attached in DM without changing any data; the calculated levels use this bot's XP formula. Import the ID columns as text to prevent spreadsheet applications from rounding Discord IDs. It accepts JSON, gzip and up to 10 numbered parts attached together (128 MiB after decompression). Keep any larger backup parts together and reassemble them in numeric order for offline inspection.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:f72addc3faf05496dee5814ecc534ec111e4419076996256b3321f20256151b8 -->
+
+Owner commands use the Discord application owner or team owner. Set `BOT_OWNER_ID` to explicitly override that with one Discord user ID or a comma-separated list. There is no built-in fallback account. On Railway, set this variable on the bot service and redeploy. Use `,help owner` in a server or DM to verify that the running bot recognizes your account and to see the private command list. Database commands remain unlisted in public help. `,db export` sends all bot data across all guilds, including AFK entries and extra persisted fields. It compresses large exports and sends numbered parts if needed. `,db read` sends a private summary, an XP spreadsheet with member IDs, totals and calculated levels, and a JSON copy of all fields. It reads the live database or a backup attached in DM without changing any data; the calculated levels use this bot's XP formula. Import the ID columns as text to prevent spreadsheet applications from rounding Discord IDs. It accepts JSON, gzip and up to 10 numbered parts attached together (128 MiB after decompression). Keep any larger backup parts together and reassemble them in numeric order for offline inspection.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 
