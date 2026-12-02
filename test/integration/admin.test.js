@@ -5,8 +5,8 @@ process.on("exit",()=>fs.rmSync(adminDir,{recursive:true,force:true}));
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { AuditLogEvent: AL, ChannelType, Collection, PermissionFlagsBits: P } = require("discord.js");
-const { client, cmds, G, cumulative, levelOf, runPingOnJoin } = require("../index");
-const { parseModStats, parseXpRows } = require("../leaderboard-import");
+const { client, cmds, G, cumulative, levelOf, runPingOnJoin } = require("../../index");
+const { parseModStats, parseXpRows } = require("../../src/shared/leaderboard-import");
 
 const ALEX = "100000000000000001", NINA = "100000000000000002", OTHER = "100000000000000003";
 const ROLE = "100000000000000004", CHAN = "100000000000000005";
@@ -371,7 +371,7 @@ test("sweeps check fresh membership and kick only ineligible perk members", asyn
   t.after(() => { client.guilds.cache.delete(f.guild.id); client.guilds.cache.delete(perk.guild.id); });
   perk.guild.roles.cache.set(ROLE, { id: ROLE, editable: true,permissions:{has:()=>false} });
   Object.assign(f.cfg.booster, { enabled: true, perksGuildId: perk.guild.id, accessBinding:perk.guild.id+":"+ROLE, perksRoleId: ROLE, exemptRoles: [OTHER] });
-  const { runAutoBoosters } = require("../index");
+  const { runAutoBoosters } = require("../../index");
 
   f.msg.client = service;
   f.cfg.booster.logChannel=CHAN; f.guild.channels.cache.set(CHAN,{isSendable:()=>true,permissionsFor:()=>({has:()=>true}),send:async()=>{}});
@@ -495,7 +495,7 @@ test("warn sends only a PNG in DM and the mod log is plain text", async () => {
 });
 
 test("confirmed and preview sweeps reject an incomplete nonempty roster", async () => {
-  const { listBoostMembers } = require("../booster-sync");
+  const { listBoostMembers } = require("../../src/features/booster/booster-sync");
   let calls = 0;
   const guild = { id: "123", memberCount: 2, client: { rest: { get: async () =>
     calls++ ? [] : [{user:{id:ALEX},roles:[],premium_since:null}] } } };
@@ -515,7 +515,7 @@ test("periodic reward retry succeeds without chat and replace preserves unrelate
   Object.assign(f.cfg,{levelRewards:{1:ROLE,2:CHAN},rewardMode:"replace",xp:{[NINA]:{total:cumulative(2),rewardRetry:"reconcile"}}});
   const roles=member.roles.cache; roles.set(ROLE,{});roles.set(OTHER,{});
   member.roles.add=async id=>roles.set(id,{});member.roles.remove=async id=>roles.delete(id);
-  await require("../index").reconcileRewards(f.guild);
+  await require("../../index").reconcileRewards(f.guild);
   assert.equal(f.cfg.xp[NINA].rewardRetry,undefined);
   assert.deepEqual([...roles.keys()].sort(),[OTHER,CHAN].sort());
 });
@@ -538,7 +538,7 @@ test("perks binding requires destination authority; late booster join restores a
 });
 
 test("XP policy rejects invalid ranges and duplicate/excluded messages; role and channel weights apply",async()=>{
-  const {policy,configure,assess}=require("../levelling");
+  const {policy,configure,assess}=require("../../src/features/leveling/levelling");
   const f=fixture();f.msg.content=" hello ";f.msg.member.roles.cache.set(ROLE,{});
   let cfg=policy({});assert.equal(configure(cfg,["range","20","10"]),null);
   cfg=configure(cfg,["range","10","10"]);cfg=configure(cfg,["multiplier","role",ROLE,"2"]);
@@ -580,7 +580,7 @@ test("replace keeps the old mapped role when Discord refuses the replacement",as
   Object.assign(f.cfg,{levelRewards:{1:ROLE,2:CHAN},rewardMode:"replace",xp:{[NINA]:{total:cumulative(2)}}});
   member.roles.cache.set(ROLE,{}); member.roles.add=async()=>{throw Object.assign(Error("permission"),{code:50013})};
   member.roles.remove=async id=>member.roles.cache.delete(id);
-  await require("../index").reconcileRewards(f.guild);
+  await require("../../index").reconcileRewards(f.guild);
   assert.ok(member.roles.cache.has(ROLE));assert.ok(f.cfg.xp[NINA].rewardRetry);
 });
 
@@ -692,7 +692,7 @@ test("delayed scheduled role lookup cannot block chat XP",async()=>{
   let release,started;
   const gate=new Promise(r=>release=r),hit=new Promise(r=>started=r);
   f.guild.members.fetch=async()=>{started();await gate;return null;};
-  const pending=require("../index").reconcileRewards(f.guild);
+  const pending=require("../../index").reconcileRewards(f.guild);
   await hit;
   try {
     const chat=client.listeners("messageCreate")[0];
@@ -745,7 +745,7 @@ test("role retries and manual XP changes stay ordered for the same member", asyn
   let release,started;const gate=new Promise(r=>release=r),hit=new Promise(r=>started=r);
   member.roles.add=async id=>{started();await gate;member.roles.cache.set(id,{});};
   member.roles.remove=async id=>member.roles.cache.delete(id);
-  const retry=require("../index").reconcileRewards(f.guild);
+  const retry=require("../../index").reconcileRewards(f.guild);
   await hit;
   try {
     const manual=f.run("setlevel",NINA,"0");
@@ -796,7 +796,7 @@ test("a level-up remains announced when an import replaces its record while role
   f.cfg.leveling=true;f.cfg.levelRewards={1:ROLE};f.cfg.xp[ALEX]={total:250,last:0,rewardRetry:"reconcile"};
   let release,started;const gate=new Promise(r=>release=r),hit=new Promise(r=>started=r);
   member.roles.add=async id=>{started();await gate;member.roles.cache.set(id,{});};
-  const retry=require("../index").reconcileRewards(f.guild);
+  const retry=require("../../index").reconcileRewards(f.guild);
   await hit;
   try {
     const chat=client.listeners("messageCreate")[0];
@@ -887,7 +887,7 @@ test("live XP applies the selected curve and level cap while a populated server 
 });
 
 test("20 members each get every crossed level in the configured channel, with no fallback on failure", async t => {
-  const {deliverLevelAnnouncements}=require("../index");
+  const {deliverLevelAnnouncements}=require("../../index");
   const f=fixture(), dest="100000000000000050", posted=[], fallback=[];
   f.cfg.leveling=true; f.cfg.levelChannel=dest; f.cfg.xpPolicy={min:500,max:500};
   let available=false;
@@ -918,7 +918,7 @@ test("20 members each get every crossed level in the configured channel, with no
 });
 
 test("level announcements allow only the levelled member's mention, including after retry", async t => {
-  const {deliverLevelAnnouncements}=require("../index");
+  const {deliverLevelAnnouncements}=require("../../index");
   const f=fixture(), dest="100000000000000051", posted=[];
   f.cfg.leveling=true; f.cfg.levelChannel=dest; f.cfg.xpPolicy={min:100,max:100};
   f.cfg.levelMessage=`{user} reached level **{level}** <@${NINA}> @everyone`;
@@ -943,7 +943,7 @@ test("level announcements allow only the levelled member's mention, including af
 });
 
 test("a rejected individual announcement stays queued without holding up later members", async t => {
-  const {deliverLevelAnnouncements}=require("../index");
+  const {deliverLevelAnnouncements}=require("../../index");
   const f=fixture(), dest="100000000000000051", sent=[];
   const now=Date.now(), clock=t.mock.method(Date,"now",()=>now);
   f.cfg.levelChannel=dest;
@@ -1062,7 +1062,7 @@ test("profile images accept Discord image bytes and refuse arbitrary URLs and no
 });
 
 test("bulk XP reset needs matching confirmation and a DM backup, then retries uncached role cleanup",async()=>{
-  const {reconcileRewards}=require("../index"), f=fixture(),mem=f.members.get(NINA);
+  const {reconcileRewards}=require("../../index"), f=fixture(),mem=f.members.get(NINA);
   f.cfg.xp[NINA]={total:100,last:0};
   f.cfg.levelRewards={1:ROLE};
   f.guild.roles.cache.set(ROLE,{editable:true});

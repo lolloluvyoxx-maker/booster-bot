@@ -1,7 +1,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { Client } = require("pg");
-const { openPostgres } = require("../postgres-store");
+const { openPostgres } = require("../../src/storage/postgres-store");
 test(
   "migration, exclusive lease, concurrent cooldown awards, backup and restart",
   { skip: !process.env.TEST_DATABASE_URL },
@@ -77,11 +77,11 @@ test(
       process.execPath,
       [
         "-e",
-        `(async()=>{const db=await require("./postgres-store").openPostgres(process.env.TEST_CRASH_URL,()=>({}));
+        `(async()=>{const db=await require("./src/storage/postgres-store").openPostgres(process.env.TEST_CRASH_URL,()=>({}));
     await db.award("1","3",17,60000);process.kill(process.pid,"SIGKILL")})()`,
       ],
       {
-        cwd: require("node:path").resolve(__dirname, ".."),
+        cwd: require("node:path").resolve(__dirname, "../.."),
         env: { ...process.env, TEST_CRASH_URL: url.href },
       },
     );
@@ -112,7 +112,7 @@ test(
     await admin.query("SET search_path TO " + schema);
     await admin.query(
       require("node:fs").readFileSync(
-        require("node:path").join(__dirname, "../sql/rollback.sql"),
+        require("node:path").join(__dirname, "../../sql/rollback.sql"),
         "utf8",
       ),
     );
@@ -144,8 +144,8 @@ test("a slow Discord reward does not stop PostgreSQL chat awards for other membe
     return work.finally(()=>{if(jobs.get(key)===work)jobs.delete(key);});
   };
   let started,release; const hit=new Promise(r=>started=r), gate=new Promise(r=>release=r);
-  const levels=require("../levelling");
-  const award=require("../chat-xp")({
+  const levels=require("../../src/features/leveling/levelling");
+  const award=require("../../src/features/leveling/chat-xp")({
     withXpGuild:(id,fn)=>serialize("g:"+id,fn),
     withRewardMember:(id,uid,fn)=>serialize("r:"+id+":"+uid,fn),
     ...levels, getPostgres:()=>store, queueDb:fn=>fn(),save:()=>{},getDb:()=>({}),

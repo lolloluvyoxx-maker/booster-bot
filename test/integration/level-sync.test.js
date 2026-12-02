@@ -4,12 +4,12 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { Collection, PermissionFlagsBits: P } = require("discord.js");
-const { LevelSyncError, syncLevelRoles } = require("../level-sync");
+const { LevelSyncError, syncLevelRoles } = require("../../src/features/leveling/level-sync");
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "level-sync-"));
 process.env.CONFIG_PATH = path.join(dir, "config.json");
 after(() => fs.rmSync(dir, { recursive: true, force: true }));
-const { client, G, cumulative, levelOf } = require("../index");
+const { client, G, cumulative, levelOf } = require("../../index");
 
 const rewards = { 5: "bronze", 25: "silver", 26: "gold" };
 const mockGuild = (id = "42") => ({ id, name: "Orbit", channels: { cache: new Collection() },
@@ -151,7 +151,7 @@ test("prefix dispatch requires Manage Server, saves XP, and awards the next tier
 });
 
 test("levelreward map registers an existing Discord role without querying or editing members", async () => {
-  const { cmds } = require("../index");
+  const { cmds } = require("../../index");
   const guild = mockGuild("44");
   const roleId = "100000000000000001";
   guild.roles.cache.set(roleId, { id: roleId, name: "Level 25" });

@@ -231,7 +231,7 @@ async function openPostgres(connectionString, seed, { onLost } = {}) {
       await c.query(schema);
       await c.query(
         require("node:fs").readFileSync(
-          require("node:path").join(__dirname, "sql/ledger.sql"),
+          require("node:path").join(__dirname, "../../sql/ledger.sql"),
           "utf8",
         ),
       );

@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const { EventEmitter } = require("node:events");
 const { AudioPlayerStatus, createAudioPlayer, entersState, getVoiceConnection } = require("@discordjs/voice");
 const { ChannelType } = require("discord.js");
-const { pages, registerMusic, trackFrom, audioResource } = require("../music");
+const { pages, registerMusic, trackFrom, audioResource } = require("../../src/features/music/music");
 
 test("Music advertises 15 registered commands and requires a voice channel to play", async () => {
   const client = new EventEmitter();

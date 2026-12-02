@@ -1,9 +1,9 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { ApplicationCommandType:Type } = require("discord.js");
-const {removeSlashCommands}=require("../prefix-commands");
-const {parseLevelFile}=require("../level-import-file");
-const {configure,policy,assess}=require("../levelling");
+const {removeSlashCommands}=require("../../src/discord/prefix-commands");
+const {parseLevelFile}=require("../../src/features/leveling/level-import-file");
+const {configure,policy,assess}=require("../../src/features/leveling/levelling");
 
 test("cleanup removes old slash registrations in both scopes and leaves context menus",async()=>{
   const deleted=[],errors=[];

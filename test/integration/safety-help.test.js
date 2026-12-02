@@ -1,7 +1,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { Collection, PermissionFlagsBits: P } = require("discord.js");
-const { client, cmds, G, PAGES, helpMessage, minorCheck } = require("../index");
+const { client, cmds, G, PAGES, helpMessage, minorCheck } = require("../../index");
 
 const OWNER = "100000000000000066", USER = "100000000000000099", BOT = "100000000000000088";
 const gid = "100000000000000011", parent = "100000000000000012", logId = "100000000000000013";
