@@ -68,6 +68,10 @@ test(
     assert.equal(db.data.extra, seed.extra);
     await db.close();
     db = null;
+    // Normalized rows can survive outside the base JSON.
+    await admin.query(`INSERT INTO ${schema}.booster_state VALUES ('61','{"booster":{"dm":true}}')`);
+    await admin.query(`INSERT INTO ${schema}.booster_member VALUES ('62','9','{"since":123}')`);
+    await admin.query(`INSERT INTO ${schema}.booster_kick_audit VALUES ('63',0,'{"id":"9"}')`);
     const { spawnSync } = require("node:child_process");
     const child = spawnSync(
       process.execPath,
@@ -83,6 +87,9 @@ test(
     );
     assert.equal(child.signal, "SIGKILL");
     db = await openPostgres(url.href, () => assert.fail());
+    assert.equal(db.data.guilds["61"].booster.dm,true);
+    assert.equal(db.data.guilds["62"].boosterState.pending["9"],123);
+    assert.deepEqual(db.data.guilds["63"].boosterState.audit,[{id:"9"}]);
     assert.equal(db.data.guilds["1"].xp["3"].total, 17);
     await admin.query(
       "INSERT INTO " +

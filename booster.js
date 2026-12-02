@@ -957,10 +957,7 @@ module.exports = function registerBooster({
           });
         return say(m, summary);
       }
-      return ok(
-        m,
-        `kicked **${plural(r.kicked, "member")}** from the perks server • restored **${plural(r.perks, "access role")}** • removed **${plural(r.removed, "obsolete role")}**${boosterIssues(r)}`,
-      );
+      return say(m,`sweep unavailable; no kicks were issued${boosterIssues(r)}`);
     }
     if (sub !== "status") return usage(m, p, U);
 

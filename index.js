@@ -999,6 +999,7 @@ function noteOwnerOverride(m,command) {
   console.info("[owner bypass]",command,m.guild?.id ?? "dm",m.author.id);
 }
 function canAct(m, target) {
+  if (target.id === client.user?.id) return "i can't moderate myself";
   if (target.id === m.author.id) return "you can't do that to yourself";
   if (target.id === m.guild.ownerId) return "you can't moderate the server owner.";
   if(m.author.id===m.guild.ownerId)return null;
@@ -1313,6 +1314,7 @@ def("ban", P.BanMembers, async (m, a, p) => {
   if (!a[0]) return usage(m, p, "ban <@user|id> [reason]");
   const user = await getUser(m, a[0], {strict:true});
   if (!user) return err(m, "use a user mention, id, or an exact unambiguous name");
+  if (user.id === client.user?.id) return err(m,"i can't moderate myself");
   const reason = reasonOf(m, a, 1);
   if (!reason) return err(m, "a reason is required");
   let mem;
@@ -1864,7 +1866,9 @@ function channelJob(id, action) {
 }
 const persistProtection=()=>{save();return durable();};
 async function freshProtectionChannel(guild,channel) {
-  return guild.channels.fetch ? guild.channels.fetch(channel.id,{force:true}) : guild.channels.cache.get(channel.id) ?? channel;
+  if (!guild.channels.fetch) return guild.channels.cache.get(channel.id) ?? channel;
+  try { return await guild.channels.fetch(channel.id,{force:true}); }
+  catch(e) { if (Number(e.code)===10003) return {id:channel.id,gone:true}; throw e; }
 }
 function logChannelChange(m,label,details) {
   const ch=m.guild.channels.cache.get(G(m.guild.id).modlog);
@@ -1872,19 +1876,20 @@ function logChannelChange(m,label,details) {
 }
 async function channelProtection(m,a,hide,remove) {
   const target=getChannel(m,a[0]);
-  if ((remove || hide || /^#|^<#/.test(a[0] || "") || /^\d{15,25}$/.test(a[0] || "")) && a[0] && !target)
+  if ((remove || hide || /^#|^<#/.test(a[0] || "") || /^\d{15,25}$/.test(a[0] || "")) && a[0] && !target && !(remove && /^\d{15,20}$/.test(idOf(a[0]))))
     return err(m,"couldn't find that channel");
-  const selected=target || m.channel;
+  const selected=target || (remove && a[0] ? {id:idOf(a[0])} : m.channel);
   return channelJob(m.guild.id,async()=>{
     const g=G(m.guild.id), records=hide?g.channelHides:g.channelLocks;
     const ch=await freshProtectionChannel(m.guild,selected).catch(()=>null);
-    if (!ch) return err(m,"couldn't verify the channel permissions");
+    if (!ch || (!remove && ch.gone)) return err(m,"couldn't verify the channel permissions");
     const role=m.guild.roles.everyone, reason=a.slice(target?1:0).join(" ").slice(0,400) || "no reason provided";
     const flags=hide?["ViewChannel"]:lockPermissions(ch);
     const result=remove ? await restoreChannel(ch,role,records,ch.id,"manual",persistProtection)
       : await protectChannel(ch,role,records,ch.id,flags,"manual",persistProtection,reason);
     if (result==="missing" || result==="busy") return err(m,"no saved permissions for this action; use lockdown off for a server lockdown, or check the channel settings");
     if (result==="failed") return err(m,"couldn't update the channel permissions; check my permissions");
+    if (result==="gone") return ok(m,"channel no longer exists; removed saved permissions");
     const label=remove?(hide?"unhidden":"unlocked"):(hide?"hidden":"locked");
     if(result!=="already")logChannelChange(m,label,`<#${ch.id}> · ${reason}`);
     return ok(m,`${label} <#${ch.id}>${result==="skipped"?" · kept permissions changed since the lock":""}`);
@@ -1905,17 +1910,18 @@ def("lockdown", P.Administrator, async (m, a) => channelJob(m.guild.id,async()=>
   }
   if (mode==="off") {
     lockdownConfirmations.delete(m.guild.id);
-    let restored=0,skipped=0,failed=0;
+    let restored=0,skipped=0,gone=0,failed=0;
     for (const [id] of active) {
       if (draining) break;
       const ch=await freshProtectionChannel(m.guild,{id}).catch(()=>null);
       const result=await restoreChannel(ch,role,g.channelLocks,id,"lockdown",persistProtection);
       if(result==="restored")restored++;
       else if(result==="skipped")skipped++;
+      else if(result==="gone")gone++;
       else failed++;
     }
     if (active.length) logChannelChange(m,"lockdown off",`${restored} restored, ${skipped} edited, ${failed} pending`);
-    return ok(m,`lockdown: ${restored} restored, ${skipped} kept manual edits, ${failed} pending retry`);
+    return ok(m,`lockdown: ${restored} restored, ${skipped} kept manual edits, ${gone} deleted channels, ${failed} pending retry`);
   }
   const saved=lockdownConfirmations.get(m.guild.id);
   if (mode!=="confirm" || !saved || saved.user!==m.author.id || saved.until<=Date.now() ||
@@ -2081,7 +2087,13 @@ def(["leveling", "levelling"], P.ManageGuild, async (m, a, p) => {
     g.purgeDays=Number(a[1]);save();return ok(m,"Confirmed former members: purge after "+g.purgeDays+" days (0 = retain)");
   }
   if(v==="config"){
-    if(a.length===1)return say(m,JSON.stringify({curve:g.xpCurve ?? {name:"legacy",percent:100},...policy(g)}));
+    if(a.length===1){
+      const config={curve:g.xpCurve ?? {name:"legacy",percent:100},...policy(g)};
+      const json=JSON.stringify(config);
+      if(json.length<=1900)return say(m,json);
+      return m.reply({content:"full leveling config attached",files:[new AttachmentBuilder(
+        Buffer.from(JSON.stringify(config,null,2)),{name:"levelling-config.json"})],allowedMentions:{parse:[],repliedUser:false}});
+    }
     if (a[1] === "arcane" && a.length === 2) {
       return withXpGuild(m.guild.id,async()=>{
         const beforePolicy=g.xpPolicy,beforeCurve=g.xpCurve;
@@ -2454,6 +2466,7 @@ def("addxp", P.ManageGuild, async (m, a, p) => {
   const amt = /^-?\d+$/.test(a[1]) ? Number(a[1]) : NaN;
   if (!mem || isNaN(amt)) return usage(m, p, "addxp <@user> <amount>");
   if (Math.abs(amt) > 10_000_000) return err(m, "that amount is too big (max 10,000,000)");
+  if (mem.user.bot) return err(m,"bots cannot receive xp");
   return withRewardMember(m.guild.id,mem.id,async()=>{
     const g=G(m.guild.id);
     const result=await withXpGuild(m.guild.id,async()=>{
@@ -2474,6 +2487,7 @@ def("setlevel", P.ManageGuild, async (m, a, p) => {
   const lvl = /^\d+$/.test(a[1]) ? Number(a[1]) : NaN;
   if (!mem || isNaN(lvl) || lvl < 0) return usage(m, p, "setlevel <@user> <level>");
   if (lvl > 1000) return err(m, "max level is 1000");
+  if (mem.user.bot) return err(m,"bots cannot receive xp");
   return withRewardMember(m.guild.id,mem.id,async()=>{
     const g=G(m.guild.id);
     const u=await withXpGuild(m.guild.id,async()=>{
@@ -2768,6 +2782,7 @@ function replySnipe(m, name, body, at, suffix = "") {
     flags: 4, allowedMentions: { parse: [], repliedUser: false } }).catch(() => {});
 }
 def(["snipe", "s"], null, async (m, a) => {
+  if (safetyMode(m.channel,G(m.guild.id).antiminor)) return say(m,"nothing to snipe");
   const n = Math.max(parseInt(a[0], 10) || 1, 1);
   const s = snipes.del.get(m.channel.id)?.[n - 1];
   if (!s) return say(m, "nothing to snipe");
@@ -2780,6 +2795,7 @@ def(["reactionsnipe", "rsnipe", "rs"], null, async (m, a) => {
   return replySnipe(m, s.user, `${s.emoji} removed from [a message](${s.url})`, s.at);
 });
 def(["editsnipe", "esnipe", "es"], null, async (m, a) => {
+  if (safetyMode(m.channel,G(m.guild.id).antiminor)) return say(m,"nothing to snipe");
   const n = Math.max(parseInt(a[0], 10) || 1, 1);
   const s = snipes.edit.get(m.channel.id)?.[n - 1];
   if (!s) return say(m, "nothing to snipe");
@@ -3788,11 +3804,13 @@ client.on("guildMemberAdd", async (mem) => {
 });
 
 client.on("messageDelete", (m) => {
-  if (!m.guild || m.author?.bot || !m.content) return;
+  if (!m.guild || m.author?.bot || !m.content || safetyRemovals.has(m.id) ||
+      safetyMode(m.channel,G(m.guild.id).antiminor)) return;
   pushSnipe(snipes.del, m.channel.id, { content: m.content, author: m.author?.username ?? "unknown", avatar: m.author?.displayAvatarURL(), at: Date.now() });
 });
 client.on("messageUpdate", (o, n) => {
-  if (!o.guild || o.author?.bot || !o.content || o.content === n.content) return;
+  if (!o.guild || o.author?.bot || !o.content || o.content === n.content ||
+      safetyMode(o.channel,G(o.guild.id).antiminor)) return;
   pushSnipe(snipes.edit, o.channel.id, { before: o.content, author: o.author?.username ?? "unknown", avatar: o.author?.displayAvatarURL(), at: Date.now() });
 });
 client.on("messageUpdate", async (old, message) => {

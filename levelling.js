@@ -51,7 +51,7 @@ function amountFor(m, cfg, min, max, words, now) {
     return bonus && (bonus.until == null || now < bonus.until) ? [bonus.factor] : [];
   });
   const factors = [...weights, channel, boost, ...bonuses];
-  const factor = cfg.boosters === "highest" ? Math.max(...factors)
+  const factor = cfg.boosters === "highest" ? Math.max(1,...factors)*Math.min(1,...factors)
     : cfg.boosters === "stack" ? 1 + factors.reduce((sum, n) => sum + (n - 1), 0)
     : (weights.length ? Math.max(...weights) : 1) * channel * boost * bonuses.reduce((product,n)=>product*n,1);
   const base = words === undefined ? min + Math.floor(Math.random() * (max - min + 1)) : max * words;
