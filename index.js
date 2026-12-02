@@ -234,7 +234,7 @@ const PAGES = {
   ] },
   13: { cat: "Utility", rows: [
     ["afk", "[reason]", "mark yourself as afk."],
-    ["avatar", "[@user]", "show a user's avatar (yours if none given)"],
+    ["avatar", "[@user]", "show a user's avatar (alias: ,av)"],
     ["clearsnipes", "", "clear all sniped deletes, edits, and removed reactions"],
     ["editsnipe", "[n]", "show the original text of the last edited message"],
     ["pingonjoin", "[on|off|channel #ch…|channel remove #ch|message <text|reset>|card <on|off>|ghost <on|off>|test]", "ping & welcome new members in a channel when they join"],
@@ -259,8 +259,7 @@ const PAGES = {
 // Preserve old component page IDs; only their display order changes.
 const VALID_PAGES = [GENERAL_PAGE, ...Object.keys(PAGES).map(Number).filter((page) => page !== GENERAL_PAGE).sort((a, b) => a - b)];
 const firstPageOf = (cat) => VALID_PAGES.find((page) => PAGES[page].cat === cat);
-// Booster + Safety are invisible (help pages, menu, help <command>) and their commands are ignored for everybody except this user id
-// The configured ID replaces the legacy owner ID for bot-wide access.
+// Booster and Safety are hidden from anyone without bot owner access.
 const {isOwner:isBotOwner,resolve:resolveOwnerApplication}=require("./bot-owner").ownerAccess(()=>client.application);
 const hasMemberPermission = (m, permission) => isBotOwner(m.author?.id) || Boolean(m.member?.permissions?.has(permission));
 const HIDDEN_CATS = new Set(["Booster", "Safety"]);
@@ -1291,8 +1290,27 @@ function commandCard(m, p, cat, row) {
 }
 
 // ---- help
+async function ownerHelp(m, prefix) {
+  if (!isBotOwner(m.author.id)) {
+    return say(m, "Owner access is not active for your account. Check the deployed service's BOT_OWNER_ID setting.");
+  }
+  const payload = { content: [
+    "Owner access is active.",
+    `• \`${prefix}booster\` — configure and manage booster perks.`,
+    `• \`${prefix}antiminor\` — configure Safety and test detection.`,
+    `• \`${prefix}study\` — review previous Safety logs.`,
+    `• \`${prefix}db export\` — receive a complete backup in DM.`,
+    `• \`${prefix}db read\` — inspect the live database or a backup attached in DM.`,
+  ].join("\n"), allowedMentions: { parse: [], repliedUser: false } };
+  if (!m.guild) return say(m, payload.content);
+  try { await m.author.send(payload); }
+  catch { return say(m, `Open a DM with the bot and run \`${prefix}help owner\` there.`); }
+  return say(m, "Owner commands sent by DM.");
+}
+
 def("help", null, async (m, a, p) => {
   const q = (a[0] || "").toLowerCase().replace(p, "");
+  if (q === "owner") return ownerHelp(m, p);
   const vis = pagesFor(m.author.id);
   const numbered = /^\d+$/.test(q) ? vis[Number(q) - 1] : undefined;
   if (q && numbered == null) {
@@ -1306,7 +1324,8 @@ def("help", null, async (m, a, p) => {
     }
   }
   const page = numbered ?? GENERAL_PAGE;
-  await m.reply({ ...helpMessage(page, m.author.id, p), allowedMentions: { repliedUser: false } });
+  await m.reply({ ...helpMessage(page, m.author.id, p), allowedMentions: { repliedUser: false },
+    ...(isBotOwner(m.author.id) ? { content: `Owner commands: \`${p}help owner\`.` } : {}) });
 });
 
 // ---- moderation
@@ -3677,6 +3696,10 @@ client.on("voiceStateUpdate", activity.voiceUpdate);
 client.on("messageCreate", async (m) => {
   if (m.author.bot) return;
   if (!m.guild) {
+    if (/^,help\s+owner$/i.test(m.content.trim())) {
+      await resolveOwnerApplication();
+      return ownerHelp(m, COMMAND_PREFIX);
+    }
     const args = /^,db(?:\s+([\s\S]*))?$/i.exec(m.content.trim());
     if (args) await cmds.get("db").fn(m, args[1]?.trim().split(/\s+/) ?? [], ",")
       .catch((e) => { console.error("[db command]", e.code || e.name); return say(m, "Couldn't complete that database operation."); });

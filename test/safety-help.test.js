@@ -106,3 +106,29 @@ test("moderation never changes the current channel when given a mistyped target"
   assert.equal(changed, 0);
   assert.equal(replies, 5);
 });
+
+test("owner help confirms access and lists hidden commands only in DM", async (t) => {
+  const prior = process.env.BOT_OWNER_ID;
+  process.env.BOT_OWNER_ID = OWNER;
+  t.after(() => { if (prior === undefined) delete process.env.BOT_OWNER_ID; else process.env.BOT_OWNER_ID = prior; });
+  const dispatch = client.listeners("messageCreate")[0];
+  const replies = [], dms = [];
+  const send = async (p) => dms.push(p.content);
+  const base = { content: ",help owner", guild: { id: gid }, channel: { id },
+    reply: async (p) => replies.push(p.content) };
+  await dispatch({ ...base, author: { id: USER, send } });
+  assert.match(replies.at(-1), /^Owner access is not active/);
+  assert.equal(dms.length, 0);
+
+  await dispatch({ ...base, author: { id: OWNER, send } });
+  assert.equal(replies.at(-1), "Owner commands sent by DM.");
+  assert.match(dms[0], /^Owner access is active/);
+  for (const command of ["booster", "antiminor", "study", "db export", "db read"]) {
+    assert.ok(dms[0].includes("`," + command + "`"), command);
+  }
+
+  await dispatch({ ...base, guild: null, content: ",HELP owner", author: { id: OWNER } });
+  assert.equal(replies.at(-1), dms[0]);
+  await dispatch({ ...base, author: { id: OWNER, send: async () => { throw new Error("DMs closed"); } } });
+  assert.match(replies.at(-1), /Open a DM with the bot/);
+});
