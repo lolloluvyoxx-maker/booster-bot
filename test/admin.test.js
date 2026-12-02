@@ -966,3 +966,153 @@ test("a rejected individual announcement stays queued without holding up later m
   await deliverLevelAnnouncements(f.guild);
   assert.deepEqual(sent,["second","first"]);
 });
+
+test("channel protections preserve old denies, restore allows, and keep later manual edits",async()=>{
+  const f=fixture(), states={ViewChannel:false,SendMessages:false,CreatePublicThreads:true,AddReactions:true};
+  f.guild.roles.everyone={id:f.guild.id};
+  let writes=0;
+  const ch={id:CHAN,type:ChannelType.GuildText,permissionOverwrites:{
+    cache:{get:()=>({
+      allow:{has:flag=>Object.entries(states).some(([key,v])=>P[key]===flag && v===true)},
+      deny:{has:flag=>Object.entries(states).some(([key,v])=>P[key]===flag && v===false)},
+    })},
+    edit:async(role,next)=>{assert.equal(role.id,f.guild.id);writes++;Object.assign(states,next);},
+  }};
+  f.guild.channels.cache.set(CHAN,ch);f.msg.channel=ch;
+  await f.run("unlock");
+  assert.equal(writes,0);
+  await f.run("hide");await f.run("unhide");
+  assert.equal(states.ViewChannel,false);
+  await f.run("lockdown");
+  assert.equal(writes,0);
+  f.msg.author=f.members.get(NINA).user;
+  await f.run("lockdown","confirm");
+  assert.equal(writes,0);
+  f.msg.author=f.members.get(ALEX).user;
+  await f.run("lockdown","confirm");
+  assert.equal(states.CreatePublicThreads,false);
+  assert.equal(states.CreatePrivateThreads,false);
+  assert.equal(JSON.parse(fs.readFileSync(process.env.CONFIG_PATH)).guilds[f.guild.id].channelLocks[CHAN].before.SendMessages,false);
+  await f.run("unlock"); // not a manual lock
+  assert.equal(states.CreatePublicThreads,false);
+  states.SendMessagesInThreads=true;
+  await f.run("lockdown","off");
+  assert.equal(states.SendMessages,false);
+  assert.equal(states.CreatePublicThreads,true);
+  assert.equal(states.CreatePrivateThreads,null);
+  assert.equal(states.SendMessagesInThreads,true);
+  assert.equal(states.AddReactions,true);
+  assert.deepEqual(f.cfg.channelLocks,{});
+});
+
+test("destructive commands reject prefix-only and ambiguous names, and timeout DMs follow success",async()=>{
+  const f=fixture(),mem=f.members.get(NINA), events=[];
+  mem.roles.highest.position=0;
+  mem.user.send=async()=>events.push("dm");
+  mem.timeout=async()=>{events.push("failed API");throw Error("Discord rejected");};
+  f.guild.members.search=async()=>new Collection([[NINA,mem]]);
+  await f.run("timeout","Ni","1m");
+  await f.run("addxp","Ni","40");
+  assert.deepEqual(events,[]);
+  assert.equal(f.cfg.xp[NINA],undefined);
+  await f.run("timeout","Nina","1m");
+  assert.deepEqual(events,["failed API"]);
+  assert.equal(f.cfg.cases.length,0);
+  f.guild.members.search=async()=>new Collection([[NINA,mem],[OTHER,{displayName:"Nina",user:{username:"Different"}}]]);
+  await f.run("timeout","Nina","1m");
+  assert.deepEqual(events,["failed API"]);
+  mem.timeout=async()=>{events.push("confirmed API");return mem;};
+  await f.run("timeout",`<@${NINA}>`,"1m");
+  assert.deepEqual(events,["failed API","confirmed API","dm"]);
+  assert.equal(f.cfg.cases[0].userId,NINA);
+});
+
+test("ordinary members can see their own warnings but cannot read other members' warnings",async t=>{
+  const f=fixture(),dispatch=client.listeners("messageCreate")[0];
+  f.msg.member.permissions={has:()=>false};
+  f.cfg.cases=[{id:1,type:"warn",userId:ALEX,modId:NINA,reason:"own warning",at:100},
+    {id:2,type:"warn",userId:NINA,modId:ALEX,reason:"private warning",at:200}];
+  t.mock.method(client.users,"fetch",async id=>f.members.get(id).user);
+  await dispatch({...f.msg,content:",warnings"});
+  assert.match(f.replies.at(-1).content,/own warning/);
+  assert.doesNotMatch(f.replies.at(-1).content,/private warning/);
+  const before=f.replies.length;
+  await dispatch({...f.msg,content:`,warnings <@${NINA}>`});
+  assert.equal(f.replies.length,before+1);
+  assert.doesNotMatch(f.replies.at(-1).content??"",/private warning/);
+});
+
+test("profile images accept Discord image bytes and refuse arbitrary URLs and non-images",async t=>{
+  const f=fixture(), downloads=[], updates=[];
+  let image=false;
+  t.mock.method(global,"fetch",async(url,options)=>{
+    downloads.push(String(url));assert.equal(options.redirect,"error");
+    return new Response(image?Buffer.from("89504e470d0a1a0a","hex"):"not an image");
+  });
+  t.mock.method(client.rest,"patch",async(_route,options)=>updates.push(options.body));
+  await f.run("setbotpfp","http://127.0.0.1/private");
+  await f.run("setbotbanner","https://cdn.discordapp.com.example.org/file.png");
+  assert.deepEqual(downloads,[]);
+  await f.run("setbotpfp","https://cdn.discordapp.com/image.png");
+  assert.deepEqual(updates,[]);
+  image=true;
+  await f.run("setbotbanner","https://cdn.discordapp.com/image.png");
+  assert.match(updates[0].banner,/^data:image\/png;base64,/);
+  assert.equal(downloads.length,2);
+});
+
+test("bulk XP reset needs matching confirmation and a DM backup, then retries uncached role cleanup",async()=>{
+  const {reconcileRewards}=require("../index"), f=fixture(),mem=f.members.get(NINA);
+  f.cfg.xp[NINA]={total:100,last:0};
+  f.cfg.levelRewards={1:ROLE};
+  f.guild.roles.cache.set(ROLE,{editable:true});
+  mem.roles.cache.set(ROLE,{});
+  f.members.delete(NINA);
+  let canRemove=false, fetched=0;
+  f.guild.members.fetch=async args=>{assert.equal(args.user,NINA);fetched++;return mem;};
+  mem.roles.remove=async id=>{if(!canRemove)throw Error("no permission");mem.roles.cache.delete(id);};
+  const preview=async()=>{
+    await f.run("resetxp","all");
+    return /confirm ([a-f0-9]{6})/.exec(f.replies.at(-1).content)[1];
+  };
+  const first=await preview();
+  f.msg.author=mem.user;
+  await f.run("resetxp","all","confirm",first);
+  assert.equal(f.cfg.xp[NINA].total,100);
+  f.msg.author=f.members.get(ALEX).user;
+  f.msg.author.send=async()=>{throw Error("DM disabled");};
+  await f.run("resetxp","all","confirm",first);
+  assert.equal(f.cfg.xp[NINA].total,100);
+  assert.equal(fetched,0);
+  f.msg.author.send=async payload=>{
+    assert.match(payload.files[0].attachment.toString(),new RegExp(NINA));
+    assert.equal(f.cfg.xp[NINA].total,100);
+  };
+  const second=await preview();
+  await f.run("resetxp","all","confirm",second);
+  await reconcileRewards(f.guild);
+  assert.equal(f.cfg.xp[NINA],undefined);
+  assert.equal(JSON.parse(fs.readFileSync(process.env.CONFIG_PATH)).guilds[f.guild.id].pendingRewardCleanup[NINA],true);
+  assert.equal(mem.roles.cache.has(ROLE),true);
+  canRemove=true;
+  await reconcileRewards(f.guild);
+  assert.equal(mem.roles.cache.has(ROLE),false);
+  assert.equal(f.cfg.pendingRewardCleanup[NINA],undefined);
+  assert.ok(fetched>=2);
+});
+
+test("configured owner bypass leaves an audit entry and still cannot moderate the server owner",async t=>{
+  const f=fixture(), dispatch=client.listeners("messageCreate")[0], notes=[];
+  const prior=process.env.BOT_OWNER_ID;
+  process.env.BOT_OWNER_ID=ALEX;
+  t.after(()=>{if(prior===undefined)delete process.env.BOT_OWNER_ID;else process.env.BOT_OWNER_ID=prior;});
+  t.mock.method(console,"info",(...args)=>notes.push(args));
+  f.msg.member.permissions={has:()=>false};
+  f.cfg.dmOnAction=false;
+  await dispatch({...f.msg,content:`,warn <@${NINA}> test`});
+  assert.deepEqual(notes, [["[owner bypass]","warn",f.guild.id,ALEX]]);
+  assert.equal(f.cfg.cases[0].reason,"test (owner override)");
+  f.guild.ownerId=NINA;
+  await dispatch({...f.msg,content:`,warn <@${NINA}> should be rejected`});
+  assert.equal(f.cfg.cases.length,1);
+});

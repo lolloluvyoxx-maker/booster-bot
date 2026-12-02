@@ -32,7 +32,13 @@ On Railway, add a PostgreSQL service and set `DATABASE_URL` on the **bot service
 
 <!-- coderabbit-ai-generated-section:v1:f451ed2eb97fdd798eb44240e653fe6925feeda901e6137815adf4b150989afd -->
 
-Set `BOT_OWNER_ID` to your Discord user ID if you want to override the Discord application owner (or team owner). The commands are unlisted and work in DM with the comma prefix. `,db export` sends all bot data across all guilds, including AFK entries and extra persisted fields. It compresses large exports and sends numbered parts if needed. `,db read` sends a private summary, an XP spreadsheet with member IDs, totals and calculated levels, and a JSON copy of all fields. It reads the live database or a backup attached in DM without changing any data; the calculated levels use this bot's XP formula. Import the ID columns as text to prevent spreadsheet applications from rounding Discord IDs. It accepts JSON, gzip and up to 10 numbered parts attached together (128 MiB after decompression). Keep any larger backup parts together and reassemble them in numeric order for offline inspection.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:715175f63a52bb42f4407a918783a013258e2b744bbd518dfb648a7abea439da -->
+
+Owner commands use the Discord application owner or team owner. Set `BOT_OWNER_ID` to explicitly override that with one Discord user ID or a comma-separated list. There is no built-in fallback account. The commands are unlisted and work in DM with the comma prefix. `,db export` sends all bot data across all guilds, including AFK entries and extra persisted fields. It compresses large exports and sends numbered parts if needed. `,db read` sends a private summary, an XP spreadsheet with member IDs, totals and calculated levels, and a JSON copy of all fields. It reads the live database or a backup attached in DM without changing any data; the calculated levels use this bot's XP formula. Import the ID columns as text to prevent spreadsheet applications from rounding Discord IDs. It accepts JSON, gzip and up to 10 numbered parts attached together (128 MiB after decompression). Keep any larger backup parts together and reassemble them in numeric order for offline inspection.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 
@@ -141,7 +147,21 @@ Existing installations continue periodic role reconciliation until explicitly op
 
 <!-- coderabbit-ai-generated-section:v1:408ec14acffec1370bde47c1d02d5687b677e6bc708ab478a655a4973c4511d6 -->
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:46d59b088b2ffb509b10e5e96ba3ae630d2d65cc681fbcbc5e6dd4890ebc4caf -->
+
+### Moderation safeguards
+
+- `,lockdown` previews the scope. Run `,lockdown confirm` from the same account within 60 seconds to lock text, forum, announcement and voice channels. `,lockdown off` restores the saved permissions and reports manual changes it kept or restores that need retrying. `,unlock` and `,unhide` only restore snapshots saved by this version; check Discord's channel settings for older locks.
+- Commands that change moderation or XP accept a mention, ID, or exact unambiguous member name. Ordinary members can view their own warnings with `,warnings`; staff can view other warnings. Moderation notifications are attempted only after the action succeeds; delivery may fail after a member leaves the server.
+- `,setbotpfp` and `,setbotbanner` accept a Discord attachment or a direct HTTPS link on an approved Discord CDN host (up to 8 MiB).
+
 ### XP, rewards and rankings
+
+`,resetxp all` previews the reset. Use the one-time confirmation code within 60 seconds. The bot must send an XP CSV backup by DM before clearing XP. Reward cleanup is saved alongside the reset and retried for uncached members by the reward reconciliation job.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 **Leveling starts off on new servers.** For Arcane-style settings, run `,levelling config arcane` before `,levelling on`. The preset is optional: `,levelling on` alone enables XP with the existing settings. Run `,levelling doctor` on Discord to check storage, XP status and reward permissions.
 
