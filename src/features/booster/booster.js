@@ -292,8 +292,10 @@ module.exports = function registerBooster({
         cfg.perksRoleId &&
         (pg?.id !== guild.id || cfg.perksRoleId !== cfg.roleId)
       ) {
-        if (!approvedAccess(guild.id, pg, cfg) || pg.available === false)
-          r.perksUnavailable = true;
+        if (!pg || pg.available === false)
+          r.perksUnavailable = "perks server is unavailable; check that the bot is in the configured server";
+        else if (!approvedAccess(guild.id, pg, cfg))
+          r.perksUnavailable = "perks access role is not authorized or usable; run booster doctor and check the role";
         else {
           try {
             sources.push({
@@ -304,8 +306,18 @@ module.exports = function registerBooster({
               count: "perks",
             });
           } catch (e) {
-            r.perksUnavailable = true;
-            console.error("[booster perks scan]", e.code || e.message);
+            const code = Number(e.code);
+            const reason = [50001, 50013].includes(code)
+              ? `Discord error ${code}: check access and permissions`
+              : signal.aborted || ["AbortError", "TimeoutError"].includes(e.name)
+                ? "the scan timed out"
+                : e.message === "incomplete member roster"
+                  ? "the member roster was incomplete"
+                  : e.message === "invalid member page" || e.message === "invalid or repeated member"
+                    ? "Discord returned invalid member data"
+                    : "Discord member scan failed";
+            r.perksUnavailable = `perks member scan failed: ${reason}`;
+            console.error("[booster perks scan]", reason);
           }
         }
       }
@@ -329,7 +341,8 @@ module.exports = function registerBooster({
           !Object.entries(getDb().guilds).some(
             ([id, s]) => id !== guild.id && s.booster?.perksGuildId === pg.id,
           );
-        if (!members || !safe()) return { ...r, kicksUnavailable: true };
+        if (!members) return { ...r, kicksUnavailable: !r.perksUnavailable };
+        if (!safe()) return { ...r, kicksUnavailable: true };
         if (
           ![
             [cfg.graceHours ?? 24, 1, 720],
@@ -590,7 +603,7 @@ module.exports = function registerBooster({
       res.kickBlocked
         ? `${res.kickBlocked} members could not be kicked; check role hierarchy`
         : "",
-      res.perksUnavailable ? "couldn't load members in the perks server" : "",
+      res.perksUnavailable || "",
       res.failures
         ? `${res.failures} member updates failed; check role order and permissions`
         : "",
