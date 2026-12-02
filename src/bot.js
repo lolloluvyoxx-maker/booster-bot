@@ -2774,6 +2774,42 @@ def("afk", null, async (m, a) => {
   save();
   return say(m, "you're now afk.");
 });
+// Cache by the CDN URL, so changing the avatar naturally changes its color.
+const avatarColors = new Map();
+async function avatarEmbedColor(url) {
+  const cached = avatarColors.get(url);
+  if (cached && Date.now() - cached.at < 600_000) return cached.value;
+  const entry = { at: Date.now() };
+  entry.value = (async () => {
+    try {
+      const image = await loadImage(await discordAttachment(url, 2 * 1024 * 1024, 2500));
+      const canvas = createCanvas(32, 32), ctx = canvas.getContext("2d");
+      ctx.drawImage(image, 0, 0, 32, 32);
+      const pixels = ctx.getImageData(0, 0, 32, 32).data;
+      const buckets = new Map();
+      for (let i = 0; i < pixels.length; i += 4) {
+        const [r, g, b, a] = pixels.subarray(i, i + 4);
+        if (a < 128) continue;
+        const key = (r >> 4) << 8 | (g >> 4) << 4 | (b >> 4);
+        const bucket = buckets.get(key) || { weight: 0, r: 0, g: 0, b: 0 };
+        bucket.weight += a; bucket.r += r * a; bucket.g += g * a; bucket.b += b * a;
+        buckets.set(key, bucket);
+      }
+      let best;
+      for (const bucket of buckets.values()) if (!best || bucket.weight > best.weight) best = bucket;
+      if (!best) return null;
+      return Math.round(best.r / best.weight) << 16 |
+        Math.round(best.g / best.weight) << 8 | Math.round(best.b / best.weight);
+    } catch {
+      return null;
+    }
+  })();
+  avatarColors.set(url, entry);
+  if (avatarColors.size > 300) avatarColors.delete(avatarColors.keys().next().value);
+  const color = await entry.value;
+  if (color === null && avatarColors.get(url) === entry) avatarColors.delete(url);
+  return color;
+}
 def(["avatar", "av"], null, async (m, a) => {
   const user = a[0] ? await getUser(m, a[0]) : m.author;
   if (!user) return say(m, "couldn't find that user");
@@ -2785,7 +2821,9 @@ def(["avatar", "av"], null, async (m, a) => {
   if (me && m.channel.permissionsFor?.(me)?.has(P.EmbedLinks) === false) {
     return m.reply({ ...options, content: `<${url("png")}>` });
   }
-  return m.reply({ ...options, embeds: [{ color: 0xd6c7b5, image: { url: url("png") } }] });
+  const colorUrl = user.displayAvatarURL({ extension: "png", size: 128, forceStatic: true });
+  const color = await avatarEmbedColor(colorUrl) ?? 0xd6c7b5;
+  return m.reply({ ...options, embeds: [{ color, image: { url: url("png") } }] });
 });
 function replySnipe(m, name, body, at, suffix = "") {
   return m.reply({ content: `**${name}** · <t:${Math.floor(at / 1000)}:R>${suffix}\n${body}`.slice(0, 2000),

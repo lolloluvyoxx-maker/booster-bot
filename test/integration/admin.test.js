@@ -1208,9 +1208,17 @@ test("avatar alias replies with an image embed and three format links for custom
   user.avatar = "example";
   user.displayAvatarURL = ({ extension, size }) => `https://cdn.discordapp.com/avatars/${NINA}/example.${extension}?size=${size}`;
   t.mock.method(client.users, "fetch", async (id) => f.members.get(id)?.user);
+  const { createCanvas } = require("@napi-rs/canvas");
+  const canvas = createCanvas(32, 32), context = canvas.getContext("2d");
+  context.fillStyle = "#2a72cc"; context.fillRect(0, 0, 32, 32);
+  t.mock.method(global, "fetch", async (url, options) => {
+    assert.equal(new URL(url).hostname, "cdn.discordapp.com");
+    assert.equal(options.redirect, "error");
+    return new Response(canvas.toBuffer("image/png"));
+  });
   await f.run("av", NINA);
   const payload = f.replies[0];
-  assert.deepEqual(payload.embeds, [{ color: 0xd6c7b5, image: { url: user.displayAvatarURL({ extension: "png", size: 1024 }) } }]);
+  assert.deepEqual(payload.embeds, [{ color: 0x2a72cc, image: { url: user.displayAvatarURL({ extension: "png", size: 1024 }) } }]);
   assert.equal(payload.content, undefined);
   assert.equal(payload.allowedMentions.repliedUser, false);
   assert.deepEqual(payload.components[0].toJSON().components.map(({ label, url }) => [label, new URL(url).pathname.split(".").pop()]),
@@ -1223,6 +1231,54 @@ test("avatar alias replies with an image embed and three format links for custom
   assert.equal(fallback.embeds, undefined);
   assert.equal(fallback.content, "<https://cdn.discordapp.com/embed/avatars/0.png>");
   assert.deepEqual(fallback.components[0].toJSON().components.map(({ label })=>label), ["PNG"]);
+});
+
+test("avatar embed uses the dominant visible color and handles missing images", async (t) => {
+  const f = fixture();
+  const { createCanvas } = require("@napi-rs/canvas");
+  const canvas = createCanvas(32, 32), context = canvas.getContext("2d");
+  let kind = "image", requests = 0;
+  f.msg.author.displayAvatarURL = ({ size }) => `https://cdn.discordapp.com/embed/avatars/42.png?size=${size}`;
+  t.mock.method(global, "fetch", async () => {
+    requests++;
+    if (kind === "failure") throw new Error("unavailable");
+    return new Response(canvas.toBuffer("image/png"));
+  });
+  // Transparent pixels must not darken the color.
+  context.fillStyle = "#e02040"; context.fillRect(0, 0, 16, 32);
+  context.fillStyle = "#1060d0"; context.fillRect(16, 0, 8, 32);
+  await f.run("av");
+  assert.equal(f.replies.at(-1).embeds[0].color, 0xe02040);
+  const afterFirst = requests;
+  await f.run("av");
+  assert.equal(requests, afterFirst);
+
+  // A changed avatar URL must get its own color, even for the same user.
+  f.msg.author.displayAvatarURL = ({ size }) => `https://cdn.discordapp.com/embed/avatars/43.png?size=${size}`;
+  context.clearRect(0, 0, 32, 32);
+  context.fillStyle = "#107080"; context.fillRect(0, 0, 32, 32);
+  await f.run("avatar");
+  assert.equal(f.replies.at(-1).embeds[0].color, 0x107080);
+
+  // An unavailable or entirely transparent image should still return the embed.
+  kind = "failure";
+  f.msg.author.displayAvatarURL = ({ size }) => `https://cdn.discordapp.com/embed/avatars/44.png?size=${size}`;
+  await f.run("av");
+  assert.ok(f.replies.at(-1).embeds[0].image.url);
+  assert.equal(f.replies.at(-1).embeds[0].color, 0xd6c7b5);
+  kind = "image";
+  await f.run("av");
+  assert.equal(f.replies.at(-1).embeds[0].color, 0x107080);
+  f.msg.author.displayAvatarURL = ({ size }) => `https://cdn.discordapp.com/embed/avatars/45.png?size=${size}`;
+  context.clearRect(0, 0, 32, 32);
+  await f.run("av");
+  assert.equal(f.replies.at(-1).embeds[0].color, 0xd6c7b5);
+
+  f.msg.channel.permissionsFor = () => ({ has: () => false });
+  const before = requests;
+  await f.run("avatar");
+  assert.equal(requests, before);
+  assert.equal(f.replies.at(-1).embeds, undefined);
 });
 
 test("AFK uses the requested plain text while retaining the reason for mentions", async (t) => {
