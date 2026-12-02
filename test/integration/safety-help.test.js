@@ -23,6 +23,7 @@ test("General opens first and is first in menu and paging for both audiences", a
       let payload;
       await cmds.get("help").fn({ author: { id: userId }, reply: async (p) => { payload = p; } }, args, ",");
       assert.equal(payload.files[0].name, "help-2.png");
+      assert.equal(payload.content, undefined);
       const menu = payload.components[0].toJSON().components[0];
       assert.equal(menu.options[0].label, "General");
       assert.equal(menu.options.some((o) => o.label === "Safety"), userId === OWNER);
@@ -48,6 +49,27 @@ test("configured bot owner can navigate a menu belonging to another member", asy
   i.user.id = "100000000000000077";
   await interaction(i);
   assert.equal(denied, 1);
+});
+
+test("help navigation clears old owner text when switching pages", async (t) => {
+  const prior = process.env.BOT_OWNER_ID;
+  process.env.BOT_OWNER_ID = OWNER;
+  t.after(() => { if (prior === undefined) delete process.env.BOT_OWNER_ID; else process.env.BOT_OWNER_ID = prior; });
+  const interaction = client.listeners("interactionCreate")[0];
+  for (const button of [true, false]) {
+    let edited;
+    const i = {
+      customId: button ? `help:go:${OWNER}:1` : `help:menu:${OWNER}`,
+      isButton: () => button, isStringSelectMenu: () => !button,
+      values: ["1"], message: { createdTimestamp: Date.now(), content: "Owner commands: `,help owner`." },
+      guild: { id: gid }, user: { id: OWNER },
+      deferUpdate: async () => {}, editReply: async (payload) => { edited = payload; },
+    };
+    await interaction(i);
+    assert.equal(edited.content, null);
+    assert.equal(edited.files[0].name, "help-1.png");
+    assert.equal(edited.components.length, 2);
+  }
 });
 
 test("Anti-minor catches clear claims and does not treat common conversation as an age claim", () => {

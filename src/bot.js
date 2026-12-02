@@ -1314,8 +1314,7 @@ def("help", null, async (m, a, p) => {
     }
   }
   const page = numbered ?? GENERAL_PAGE;
-  await m.reply({ ...helpMessage(page, m.author.id, p), allowedMentions: { repliedUser: false },
-    ...(isBotOwner(m.author.id) ? { content: `Owner commands: \`${p}help owner\`.` } : {}) });
+  await m.reply({ ...helpMessage(page, m.author.id, p), allowedMentions: { repliedUser: false } });
 });
 
 // ---- moderation
@@ -3886,7 +3885,7 @@ client.on("interactionCreate", async (i) => {
       const page = act === "menu" ? Number(i.values[0]) : Number(pageStr);
       const prefix = i.guild ? G(i.guild.id).prefix : ",";
       await i.deferUpdate();
-      return await i.editReply({ ...helpMessage(page, ownerId, prefix), attachments: [] });
+      return await i.editReply({ ...helpMessage(page, ownerId, prefix), content: null, attachments: [] });
     }
     // anti-minor buttons
     if (i.isButton() && /^am:(ban|ignore):\d{15,25}$/.test(i.customId)) {
