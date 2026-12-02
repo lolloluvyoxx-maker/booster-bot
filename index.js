@@ -2037,7 +2037,7 @@ def(["leveling", "levelling"], P.ManageGuild, async (m, a, p) => {
     }
     if (a[1] === "curve") {
       const curve = parseCurve(a[2],a[3]);
-      if (!curve || a.length > 4) return usage(m,p,"levelling config curve <linear|exponential|constant|legacy> [multiplier]");
+      if (!curve || a.length > 4) return usage(m,p,"levelling config curve <linear|exponential|constant|flat|legacy> [multiplier]");
       return withXpGuild(m.guild.id,async()=>{
         if (curve.name === (g.xpCurve?.name ?? "legacy") && curve.percent === (g.xpCurve?.percent ?? 100))
           return info(m,"That XP curve is already selected.");

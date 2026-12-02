@@ -23,6 +23,17 @@ test("all three curves round each target level before summing, with stable bound
   assert.equal(progression({xpCurve:parseCurve("linear","0.5")}).need(9),538);
 });
 
+test("flat is an alias for constant, including its multiplier and XP thresholds",()=>{
+  const xpCurve=parseCurve("flat","0.75");
+  assert.deepEqual(xpCurve,parseCurve("constant","0.75"));
+  assert.deepEqual(xpCurve,{name:"constant",percent:75});
+  const levels=progression({xpCurve});
+  assert.equal(levels.cumulative(3),2250);
+  assert.deepEqual(levels.levelOf(2249),{level:2,into:749});
+  assert.deepEqual(levels.levelOf(2250),{level:3,into:0});
+  assert.equal(parseCurve("flat","0"),null);
+});
+
 test("message word mode honors restrictions and additive boosters",()=>{
   const g={xpPolicy:{max:10,duplicate:0,mode:"perword",boosters:"stack",allowChannels:["parent"],
     role:{role:1.25},channel:{parent:1.1},boost:1}};

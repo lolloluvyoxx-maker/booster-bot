@@ -2,6 +2,7 @@ const legacy = require("./levelling");
 const curves = new Set(["legacy", "linear", "exponential", "constant"]);
 const compiled = new Map();
 function parseCurve(name, scale = "1") {
+  if (name === "flat") name = "constant";
   const percent = Math.round(Number(scale) * 100);
   if (!curves.has(name) || !/^\d+(\.\d{1,2})?$/.test(scale) ||
       percent < 1 || percent > 1000 || (name === "legacy" && percent !== 100)) return null;
