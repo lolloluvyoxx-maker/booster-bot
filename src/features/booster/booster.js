@@ -38,8 +38,8 @@ module.exports = function registerBooster({
   const isExempt = (member, cfg) =>
     cfg.exemptRoles.some((r) => member.roles.cache.has(r));
   const tpl = (template, member) =>
-    String(template).replace(/\{(user|server|guild)\}/g, (_, key) =>
-      key === "user" ? `<@${member.id}>` : member.guild.name);
+    String(template).replace(/\{(user|server|guild)\}/gi, (_, key) =>
+      key.toLowerCase() === "user" ? `<@${member.id}>` : member.guild.name);
   const perksGuildOf = (c, cfg) =>
     cfg.perksGuildId
       ? (c?.guilds ?? client.guilds).cache.get(cfg.perksGuildId)
@@ -186,7 +186,9 @@ module.exports = function registerBooster({
             return;
           detail += !pm
             ? ", not in the perks server"
-            : (await changeRole(pm, perksRole, perksId))
+            : !boosting && cfg.perksExemptRoles?.some(id => pm.roles.cache.has(id))
+              ? ", perks access kept (exempt)"
+              : (await changeRole(pm, perksRole, perksId))
               ? boosting
                 ? ", perks access granted"
                 : ", perks access removed"
@@ -206,8 +208,7 @@ module.exports = function registerBooster({
     if (!notification) return;
     const { dmFailed } = notification;
     if (dmFailed) detail += " · couldn't deliver DM";
-    const log =
-      cfg.logChannel && member.guild.channels.cache.get(cfg.logChannel);
+    const log = cfg.logChannel && member.guild.channels.cache.get(cfg.logChannel);
     if (log) {
       try {
         const png = await boostLogImage(member, boosting, detail, pg?.name);
@@ -459,6 +460,16 @@ module.exports = function registerBooster({
             if (ch)
               await ch.send({ content: text, allowedMentions: { parse: [] } });
             else console.warn("[booster breaker]", guild.id, text);
+          },
+          onKick: async (id) => {
+            try {
+              await log.send({
+                content: `<@${id}> was kicked from **${pg.name}** after the boost grace period expired.`,
+                allowedMentions: { parse: [] },
+              });
+            } catch (e) {
+              console.error("[booster kick log]", e.code || e.name);
+            }
           },
           notify: cfg.dm
             ? async (id, until) => {
@@ -806,7 +817,7 @@ module.exports = function registerBooster({
     if (sub === "boostmsg" || sub === "unboostmsg") {
       const key = sub === "boostmsg" ? "boostMsg" : "unboostMsg";
       if (!a[1])
-        return info(m, `current: ${cfg[key]}\nvariables: {user} {server} {guild}`);
+        return info(m, `current: ${cfg[key]}\nvariables: {user} = member, {server} or {guild} = main server${key === "unboostMsg" && !cfg.dm ? `\nDMs are off. Enable them with ${p}booster dm on.` : ""}`);
       cfg[key] =
         off(a[1]) && a.length === 2
           ? DEFAULTS().booster[key]
@@ -818,6 +829,12 @@ module.exports = function registerBooster({
       );
     }
     if (sub === "perks") {
+      if (!a[1]) {
+        const pg = perksGuildOf(m.client, cfg);
+        return info(m, cfg.perksGuildId
+          ? `perks server: ${pg?.name || "unavailable"} (${cfg.perksGuildId}) • access role: ${cfg.perksRoleId || "not set"}${approvedAccess(m.guild.id, pg, cfg) ? "" : ` • run ${p}booster doctor to check the binding`}`
+          : `no perks server set. Use ${p}booster perks <server ID>.`);
+      }
       if (off(a[1])) {
         cfg.perksGuildId = null;
         cfg.perksRoleId = null;
@@ -905,19 +922,43 @@ module.exports = function registerBooster({
       return ok(m, `boosts will be logged in ${ch}`);
     }
     if (sub === "exempt") {
-      const act = (a[1] || "").toLowerCase();
-      const role = getRole(m, a.slice(2).join(" "));
-      if (!["add", "remove"].includes(act) || !role)
-        return usage(m, p, "booster exempt <add|remove> <@role>");
-      cfg.exemptRoles =
-        act === "add"
-          ? [...new Set([...cfg.exemptRoles, role.id])]
-          : cfg.exemptRoles.filter((x) => x !== role.id);
+      const action = (a[1] || "").toLowerCase();
+      if (!action || action === "list") {
+        const list = (ids) => ids?.map(id => `<@&${id}>`).join(", ") || "none";
+        return info(m, `Exempt roles • main: ${list(cfg.exemptRoles)}\nperks: ${list(cfg.perksExemptRoles)}\n${p}booster exempt [add|remove] <role ID, mention or main role name>`);
+      }
+      const act = action === "remove" ? "remove" : "add";
+      const input = a.slice(["add", "remove"].includes(action) ? 2 : 1).join(" ");
+      if (!input) return usage(m, p, "booster exempt [add|remove] <role ID or mention>");
+      const id = idOf(input), pg = perksGuildOf(m.client, cfg);
+      let role = getRole(m, input);
+      let key = "exemptRoles";
+      if (!role && id) {
+        role = pg?.roles.cache.get(id);
+        if (role || cfg.perksExemptRoles?.includes(id)) key = "perksExemptRoles";
+        if (!role && act === "add") {
+          try {
+            const fetchRole = (guild) => guild.roles.fetch?.(id, { force: true }).catch(e => {
+              if (Number(e.code) === 10011) return null;
+              throw e;
+            });
+            role = await fetchRole(m.guild);
+            if (role) key = "exemptRoles";
+            else if (pg) {
+              role = await fetchRole(pg);
+              if (role) key = "perksExemptRoles";
+            }
+          } catch {
+            return err(m, "couldn't verify that role ID; retry");
+          }
+        }
+      }
+      if (!role && (act !== "remove" || !id || !cfg[key]?.includes(id)))
+        return err(m, "role not found in the main or configured perks server; check the role ID");
+      const roleId = role?.id ?? id;
+      cfg[key] = act === "add" ? [...new Set([...(cfg[key] || []), roleId])] : (cfg[key] || []).filter(x => x !== roleId);
       save();
-      return ok(
-        m,
-        `**${role.name}** ${act === "add" ? "is now exempt from" : "is no longer exempt from"} perk removal`,
-      );
+      return ok(m, `**${role?.name || roleId}** ${act === "add" ? "is now exempt from" : "is no longer exempt from"} perk removal (${key === "exemptRoles" ? "main" : "perks"} role)`);
     }
     if (sub === "sync") {
       if (!cfg.roleId && !cfg.perksRoleId)
@@ -932,6 +973,8 @@ module.exports = function registerBooster({
           m,
           "couldn't load the member list (the server is big or discord is slow) — try again in a moment",
         );
+      if (r.busy || r.perksUnavailable || r.rolesUnavailable || r.sharedRole || r.changed || r.failures)
+        return err(m, `sync incomplete • main roles granted: ${r.role} • perks roles granted: ${r.perks}${boosterIssues(r)}`);
       return ok(
         m,
         `synced • role given to **${plural(r.role, "booster")}**${cfg.perksRoleId ? ` • perks given to **${plural(r.perks, "member")}**` : ""}${boosterIssues(r)}`,
