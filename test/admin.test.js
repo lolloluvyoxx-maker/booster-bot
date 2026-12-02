@@ -1116,3 +1116,88 @@ test("configured owner bypass leaves an audit entry and still cannot moderate th
   await dispatch({...f.msg,content:`,warn <@${NINA}> should be rejected`});
   assert.equal(f.cfg.cases.length,1);
 });
+
+test("lock can retry a definite denial; deleted channels do not keep a lockdown active",async()=>{
+  const f=fixture(), states={SendMessages:true};
+  f.guild.roles.everyone={id:f.guild.id};
+  const ch={id:CHAN,type:ChannelType.GuildText,permissionOverwrites:{
+    cache:{get:()=>({allow:{has:flag=>flag===P.SendMessages && states.SendMessages===true},
+      deny:{has:flag=>flag===P.SendMessages && states.SendMessages===false}})},
+    edit:async(_,next)=>{if(!allowed)throw Object.assign(Error(),{code:50013});Object.assign(states,next);},
+  }};
+  let allowed=false,gone=false,network=false;
+  f.msg.channel=ch;f.guild.channels.cache.set(CHAN,ch);
+  f.guild.channels.fetch=async()=>{if(network || gone)throw Object.assign(Error(),{code:gone?10003:500});return ch;};
+  await f.run("lock");
+  assert.equal(f.cfg.channelLocks[CHAN],undefined);
+  allowed=true;
+  await f.run("lock");
+  assert.equal(states.SendMessages,false);
+  await f.run("unlock");
+  assert.equal(states.SendMessages,true);
+  await f.run("lockdown");await f.run("lockdown","confirm");
+  network=true;
+  await f.run("lockdown","off");
+  assert.ok(f.cfg.channelLocks[CHAN]);
+  network=false;gone=true;
+  await f.run("lockdown","off");
+  assert.equal(f.cfg.channelLocks[CHAN],undefined);
+  assert.match(f.replies.at(-1).content,/1 deleted channels/);
+});
+
+test("lost lock replies retain the original permissions for a later retry and restore",async()=>{
+  const f=fixture(), states={SendMessages:true};
+  f.guild.roles.everyone={id:f.guild.id};
+  let attempts=0;
+  const ch={id:CHAN,type:ChannelType.GuildText,permissionOverwrites:{
+    cache:{get:()=>({allow:{has:flag=>flag===P.SendMessages && states.SendMessages===true},
+      deny:{has:flag=>flag===P.SendMessages && states.SendMessages===false}})},
+    edit:async(_,next)=>{if(++attempts===1)throw Error("connection lost");Object.assign(states,next);},
+  }};
+  f.msg.channel=ch;f.guild.channels.cache.set(CHAN,ch);
+  await f.run("lock");
+  assert.equal(f.cfg.channelLocks[CHAN].before.SendMessages,true);
+  await f.run("lock");
+  assert.equal(states.SendMessages,false);
+  await f.run("unlock");
+  assert.equal(states.SendMessages,true);
+});
+
+test("anti-minor channels do not republish deleted or edited messages through snipe",async()=>{
+  const f=fixture();
+  f.cfg.antiminor={enabled:true,channels:[CHAN],mediaChannels:[]};
+  const [edit]=client.listeners("messageUpdate"), [del]=client.listeners("messageDelete");
+  const msg={...f.msg,content:"I'm 14",channel:f.msg.channel};
+  del(msg);edit(msg,{...msg,content:"edited"});
+  await f.run("snipe");
+  assert.match(f.replies.at(-1).content,/nothing|no message/i);
+  await f.run("editsnipe");
+  assert.match(f.replies.at(-1).content,/nothing|no message/i);
+});
+
+test("large leveling configs are delivered as complete JSON attachments",async()=>{
+  const f=fixture();
+  f.cfg.xpPolicy={bonuses:Object.fromEntries(Array.from({length:100},(_,i)=>["user:"+String(100000+i),{factor:1.5,until:null}]))};
+  f.msg.reply=async payload=>{assert.ok(payload.content.length<=2000);f.replies.push(payload);};
+  await f.run("levelling","config");
+  const file=f.replies.at(-1).files[0];
+  assert.equal(file.name,"levelling-config.json");
+  assert.equal(Object.keys(JSON.parse(file.attachment).bonuses).length,100);
+});
+
+test("manual XP rejects bot targets and a failed sweep never looks completed",async()=>{
+  const f=fixture(), member=f.members.get(NINA);
+  member.user.bot=true;
+  await f.run("addxp",NINA,"100");await f.run("setlevel",NINA,"2");
+  assert.equal(f.cfg.xp[NINA],undefined);
+  f.members.set(client.user.id,{id:client.user.id,user:{...client.user,username:"Booster Bot"},roles:{cache:new Map(),highest:{position:0}}});
+  await f.run("warn",client.user.id,"test");
+  assert.equal(f.cfg.cases.length,0);
+  f.guild.memberCount=f.members.size;
+  f.guild.client=f.msg.client;
+  // A complete main roster plus an unconfigured perks server cannot produce a sweep.
+  f.guild.client.rest={get:async(_route,{query})=>query.get("after")==="0" ?
+    [...f.members.values()].map(m=>({user:m.user,roles:[]})) : []};
+  await f.run("booster","sweep");
+  assert.match(f.replies.at(-1).content??"",/sweep unavailable/i);
+});

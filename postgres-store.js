@@ -268,9 +268,9 @@ async function openPostgres(connectionString, seed, { onLost } = {}) {
         };
       }
       for (const r of (await c.query("SELECT * FROM booster_state")).rows)
-        Object.assign(row.data.guilds[r.guild_id], r.data);
+        Object.assign((row.data.guilds[r.guild_id] ??= {}), r.data);
       for (const r of (await c.query("SELECT * FROM booster_member")).rows) {
-        const st = (row.data.guilds[r.guild_id].boosterState ??= {});
+        const st = ((row.data.guilds[r.guild_id] ??= {}).boosterState ??= {});
         if (r.data.since != null) (st.pending ??= {})[r.user_id] = r.data.since;
         if (r.data.notification != null)
           (st.notifications ??= {})[r.user_id] = r.data.notification;
@@ -280,7 +280,7 @@ async function openPostgres(connectionString, seed, { onLost } = {}) {
           "SELECT * FROM booster_kick_audit ORDER BY guild_id,ordinal",
         )
       ).rows) {
-        const st = (row.data.guilds[r.guild_id].boosterState ??= {});
+        const st = ((row.data.guilds[r.guild_id] ??= {}).boosterState ??= {});
         (st.audit ??= []).push(r.data);
       }
       return row.data;

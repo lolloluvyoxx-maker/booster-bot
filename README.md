@@ -205,7 +205,13 @@ Existing installations continue periodic role reconciliation until explicitly op
 
 <!-- coderabbit-ai-generated-section:v1:0adcc829ad5078006082bfa84e4f72934cb2472730bc25eb43b0f19dfbf62172 -->
 
-Use `,levelling config arcane` to use linear progression on a server that has no XP and no selected curve. The preset also defaults duplicate filtering to off and chooses the highest XP booster; it preserves explicitly configured settings. A server with existing XP keeps its current curve, total XP and levels. Its members retain their rewards. All options work with the existing comma commands. Use `,levelling config curve flat [multiplier]` as an alias for `constant` (1,000 XP per level at multiplier 1). The same curve-change restrictions apply.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:f8af5e04d541b9f57375ee93b6fccdb9d282b13488c4abf39acd1b480554496c -->
+
+Use `,levelling config arcane` to use linear progression on a server that has no XP and no selected curve. The preset also defaults duplicate filtering to off and chooses the highest XP booster; it preserves explicitly configured settings. A server with existing XP keeps its current curve, total XP and levels. Its members retain their rewards. All options work with the existing comma commands. Use `,levelling config curve flat [multiplier]` as an alias for `constant` (1,000 XP per level at multiplier 1). The same curve-change restrictions apply. In `highest` mode the largest bonus is multiplied by the strongest configured penalty, if any. Regular gains in `stack` and `legacy` use their existing rules.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 

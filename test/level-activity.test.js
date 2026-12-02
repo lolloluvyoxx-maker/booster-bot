@@ -76,3 +76,13 @@ test("voice XP waits for the configured quorum, excludes muted members, and rese
   await activity.voiceTick([guild],25000);
   assert.equal(awards.length,2);
 });
+
+test("highest mode combines the largest bonus and strongest penalty",()=>{
+  const msg={author:{id:"u"},guild:{id:"g"},channel:{id:"c"},content:"valid message",
+    member:{roles:{cache:new Map([["r",true]])}}};
+  const cfg=fields=>policy({xpPolicy:{min:100,max:100,boosters:"highest",...fields}});
+  assert.equal(assess(msg,cfg({channel:{c:0.5}})).amount,50);
+  assert.equal(assess(msg,cfg({channel:{c:0.5},role:{r:3}})).amount,150);
+  assert.equal(assess(msg,cfg({channel:{c:2},role:{r:3}})).amount,300);
+  assert.equal(assess(msg,cfg({channel:{c:0.5},role:{r:3},boosters:"legacy"})).amount,150);
+});
