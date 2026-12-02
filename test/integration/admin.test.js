@@ -1313,3 +1313,51 @@ test("first protected command resolves application owner, even with no guild per
   await client.listeners("messageCreate")[0]({ ...f.msg, author: other.user, member: other, content: ",antiminor off" });
   assert.equal(f.cfg.antiminor.enabled, true);
 });
+
+test("booster sweep reports whether setup or the perks scan failed and issues no kicks", async (t) => {
+  const f = fixture(), perk = fixture(), logs = [], kicks = [];
+  let scenario = "permission";
+  const service = {
+    guilds: client.guilds,
+    rest: { get: async (route, { query }) => {
+      const id = route.split("/")[2];
+      if (id === perk.guild.id) {
+        if (scenario === "permission") throw Object.assign(new Error("sensitive detail"), { code: 50013 });
+        if (scenario === "timeout") throw Object.assign(new Error("sensitive detail"), { name: "TimeoutError" });
+        return [];
+      }
+      return query.get("after") === "0"
+        ? [...f.members.values()].map(member => ({ user: member.user, roles: [] })) : [];
+    } },
+  };
+  f.guild.client = service;
+  perk.guild.client = service;
+  perk.guild.members.me = { permissions: { has: () => true } };
+  perk.guild.members.fetch = async () => { kicks.push("inspection must not run"); };
+  perk.guild.roles.cache.set(ROLE, { id: ROLE, editable: true, permissions: { has: () => false } });
+  Object.assign(f.cfg.booster, { enabled: true, autoSweep: true, autoKick: true,
+    perksGuildId: perk.guild.id, perksRoleId: ROLE, accessBinding: perk.guild.id + ":" + ROLE });
+  client.guilds.cache.set(f.guild.id, f.guild);
+  t.after(() => { client.guilds.cache.delete(f.guild.id); client.guilds.cache.delete(perk.guild.id); });
+  t.mock.method(console, "error", (...args) => logs.push(args.join(" ")));
+  const { runAutoBoosters } = require("../../index");
+  const run = async () => {
+    logs.length = 0;
+    await runAutoBoosters();
+    assert.deepEqual(kicks, []);
+    return logs.join("\n");
+  };
+
+  assert.match(await run(), /perks server.*unavailable/i);
+  client.guilds.cache.set(perk.guild.id, perk.guild);
+  f.cfg.booster.accessBinding = null;
+  assert.match(await run(), /access role.*not authorized/i);
+  f.cfg.booster.accessBinding = perk.guild.id + ":" + ROLE;
+  const failed = await run();
+  assert.match(failed, /perks.*member scan.*50013/i);
+  assert.doesNotMatch(failed, /sensitive detail/);
+  scenario = "timeout";
+  assert.match(await run(), /scan timed out/i);
+  scenario = "incomplete";
+  assert.match(await run(), /member roster was incomplete/i);
+});
