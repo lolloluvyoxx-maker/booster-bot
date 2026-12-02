@@ -112,3 +112,40 @@ test("HTML returned by a trusted source is rejected before starting the decoder"
   await assert.rejects(audioResource({ url: "https://audio.example.com/" }, new AbortController().signal, 50, assert.fail),
     /supported audio file/);
 });
+
+test("owner controls an existing player remotely and external disconnect posts one red notice", async (t) => {
+  const client = new EventEmitter();
+  client.user = { id: "bot" };
+  const commands = new Map(), results = [], sends = [];
+  registerMusic(client, {
+    def: (name, _, handler) => commands.set(name, handler),
+    isBotOwner: (id) => id === "owner",
+    card: (_, layout) => results.push(layout),
+    err: (_, message) => results.push(message),
+  });
+  const guild = { id: "music-owner", members: { me: {} },
+    voiceAdapterCreator: () => ({ sendPayload: () => true, destroy: () => {} }) };
+  t.after(() => getVoiceConnection(guild.id)?.destroy());
+  const room = { id: "room", type: ChannelType.GuildVoice, joinable: true, permissionsFor: () => ({ has: () => true }) };
+  const m = { guild, author: { id: "owner", username: "Owner" }, member: { voice: { channel: room } },
+    channel: { send: async (payload) => sends.push(payload) },
+    attachments: { first: () => ({ url: "https://cdn.discordapp.com/attachments/1/2/track.wav" }) } };
+  const run = (cmd, msg) => commands.get(cmd)(msg, [], ",");
+  const remote = { ...m, member: { voice: {} } };
+  await run("play", remote);
+  assert.match(results.pop(), /join a regular voice channel/);
+  await run("play", m);
+  await run("stop", { ...remote, author: { id: "other" } });
+  assert.match(results.pop(), /join a regular voice channel/);
+  await run("stop", remote);
+  assert.equal(results.pop().title, "Playback stopped");
+  const old = { channelId: room.id }, next = { id: client.user.id, guild, channelId: null };
+  client.emit("voiceStateUpdate", old, next);
+  client.emit("voiceStateUpdate", old, next);
+  assert.equal(getVoiceConnection(guild.id), undefined);
+  assert.deepEqual(sends.map(x => x.embeds[0]), [{ color: 0xdc3030, description: "I have been kicked from the voice channel 🙁" }]);
+  await run("play", m);
+  await run("leave", remote);
+  client.emit("voiceStateUpdate", old, next);
+  assert.equal(sends.length, 1);
+});

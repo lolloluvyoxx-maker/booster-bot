@@ -1201,3 +1201,59 @@ test("manual XP rejects bot targets and a failed sweep never looks completed",as
   await f.run("booster","sweep");
   assert.match(f.replies.at(-1).content??"",/sweep unavailable/i);
 });
+
+test("avatar alias replies with an image embed and three format links for custom avatars", async (t) => {
+  const f = fixture();
+  const user = f.members.get(NINA).user;
+  user.avatar = "example";
+  user.displayAvatarURL = ({ extension, size }) => `https://cdn.discordapp.com/avatars/${NINA}/example.${extension}?size=${size}`;
+  t.mock.method(client.users, "fetch", async (id) => f.members.get(id)?.user);
+  await f.run("av", NINA);
+  const payload = f.replies[0];
+  assert.deepEqual(payload.embeds, [{ color: 0xd6c7b5, image: { url: user.displayAvatarURL({ extension: "png", size: 1024 }) } }]);
+  assert.equal(payload.content, undefined);
+  assert.equal(payload.allowedMentions.repliedUser, false);
+  assert.deepEqual(payload.components[0].toJSON().components.map(({ label, url }) => [label, new URL(url).pathname.split(".").pop()]),
+    [["PNG", "png"], ["JPG", "jpg"], ["WEBP", "webp"]]);
+
+  f.msg.channel.permissionsFor = () => ({ has: () => false });
+  f.msg.author.displayAvatarURL = () => "https://cdn.discordapp.com/embed/avatars/0.png";
+  await f.run("avatar");
+  const fallback = f.replies[1];
+  assert.equal(fallback.embeds, undefined);
+  assert.equal(fallback.content, "<https://cdn.discordapp.com/embed/avatars/0.png>");
+  assert.deepEqual(fallback.components[0].toJSON().components.map(({ label })=>label), ["PNG"]);
+});
+
+test("AFK uses the requested plain text while retaining the reason for mentions", async (t) => {
+  const f = fixture(",afk away for dinner");
+  const dispatch = client.listeners("messageCreate")[0];
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  await dispatch(f.msg);
+  assert.equal(f.replies.at(-1).content, "you're now afk.");
+  const other = f.members.get(NINA);
+  await dispatch({ ...f.msg, author: other.user, member: other, content: "hello", mentions: { users: new Collection([[ALEX, f.msg.author]]) } });
+  assert.match(f.replies.at(-1).content, /away for dinner/);
+  Date.now.mock.mockImplementation(() => now + (10 * 60 + 32) * 60_000);
+  await dispatch({ ...f.msg, content: "back" });
+  assert.equal(f.replies.at(-1).content, "removed your afk (**afk for 10h 32m**).");
+  const count = f.replies.length;
+  await dispatch({ ...f.msg, content: "still back" });
+  assert.equal(f.replies.length, count);
+});
+
+test("first protected command resolves application owner, even with no guild permission", async (t) => {
+  const prior = process.env.BOT_OWNER_ID, app = client.application;
+  delete process.env.BOT_OWNER_ID;
+  client.application = { fetch: async () => ({ owner: { id: ALEX } }) };
+  t.after(() => { client.application = app; if (prior !== undefined) process.env.BOT_OWNER_ID = prior; });
+  const f = fixture(",antiminor on");
+  f.msg.member.permissions = { has: () => false };
+  await client.listeners("messageCreate")[0](f.msg);
+  assert.equal(f.cfg.antiminor.enabled, true);
+  const other = f.members.get(NINA);
+  other.permissions = { has: () => true };
+  await client.listeners("messageCreate")[0]({ ...f.msg, author: other.user, member: other, content: ",antiminor off" });
+  assert.equal(f.cfg.antiminor.enabled, true);
+});

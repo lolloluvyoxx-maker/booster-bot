@@ -1276,7 +1276,7 @@ function minorCheck(text, dbg) {
 // ---------------------------------------------------------------------
 const cmds = new Map();
 const def = (names, perm, fn) => { for (const n of [].concat(names)) cmds.set(n, { perm, fn, name: [].concat(names)[0] }); };
-registerMusic(client, { def, card, err, usage });
+registerMusic(client, { def, card, err, usage, isBotOwner });
 
 function commandCard(m, p, cat, row) {
   const [name, args, desc] = row;
@@ -2764,7 +2764,7 @@ def("afk", null, async (m, a) => {
   const reason = a.join(" ").slice(0, 100) || "afk";
   db.afk[`${m.guild.id}-${m.author.id}`] = { reason, at: Date.now() };
   save();
-  say(m, `you're now afk: ${reason}`);
+  return say(m, "you're now afk.");
 });
 def(["avatar", "av"], null, async (m, a) => {
   const user = a[0] ? await getUser(m, a[0]) : m.author;
@@ -2772,10 +2772,12 @@ def(["avatar", "av"], null, async (m, a) => {
   const url = (ext) => user.displayAvatarURL({ extension: ext, size: 1024, forceStatic: true });
   const link = (label, ext) => new ButtonBuilder().setLabel(label).setStyle(ButtonStyle.Link).setURL(url(ext));
   const row = new ActionRowBuilder().addComponents(...(user.avatar ? [link("PNG", "png"), link("JPG", "jpg"), link("WEBP", "webp")] : [link("PNG", "png")]));
-  const image = await discordAttachment(url("png")).catch(() => null);
-  return m.reply({ content: `${user.username}'s avatar`, components: [row], flags: 4,
-    ...(image ? { files: [new AttachmentBuilder(image, { name: "avatar.png" })] } : {}),
-    allowedMentions: { parse: [], repliedUser: false } }).catch(() => {});
+  const options = { components: [row], allowedMentions: { parse: [], repliedUser: false } };
+  const me = m.guild.members.me;
+  if (me && m.channel.permissionsFor?.(me)?.has(P.EmbedLinks) === false) {
+    return m.reply({ ...options, content: `<${url("png")}>` });
+  }
+  return m.reply({ ...options, embeds: [{ color: 0xd6c7b5, image: { url: url("png") } }] });
 });
 function replySnipe(m, name, body, at, suffix = "") {
   return m.reply({ content: `**${name}** · <t:${Math.floor(at / 1000)}:R>${suffix}\n${body}`.slice(0, 2000),
@@ -3694,6 +3696,8 @@ client.on("messageCreate", async (m) => {
     catch (e) { console.error("[db command]", e.code || e.name); await say(m, "Couldn't complete that database operation."); }
     return;
   }
+  // Permission checks inside commands must not race the initial application fetch.
+  if (cmds.has(cmdName)) await resolveOwnerApplication();
   const g = G(m.guild.id);
   const safety = safetyMode(m.channel, g.antiminor);
   if (safety && !canRunCommand(m, cmdName) && await enforceSafety(m, g.antiminor, safety)) return;
@@ -3720,9 +3724,10 @@ client.on("messageCreate", async (m) => {
 
   // afk (plain messages)
   const key = `${m.guild.id}-${m.author.id}`;
-  if (db.afk[key] && cmdName !== "afk") {
+  const previousAfk = db.afk[key];
+  if (previousAfk && cmdName !== "afk") {
     delete db.afk[key]; save();
-    say(m, `👋 ${m.author} welcome back, your afk was removed`);
+    await say(m, `removed your afk (**afk for ${afkFor(Date.now() - previousAfk.at)}**).`);
   }
   for (const u of m.mentions?.users?.values() ?? []) {
     if (u.bot || u.id === m.author.id) continue;
@@ -3835,6 +3840,8 @@ const pendingSafety = new Set(), settledSafety = new Set();
 client.on("interactionCreate", async (i) => {
   try {
     if (i.isChatInputCommand?.()) return;
+    if ((i.isButton() && /^(ms|lb|help|am):/.test(i.customId)) ||
+        (i.isStringSelectMenu() && i.customId.startsWith("help:"))) await resolveOwnerApplication();
     // an old menu (e.g. the bot restarted meanwhile) is switched off; a used one stays alive 5 more minutes
     if ((i.isButton() || i.isStringSelectMenu()) && /^(help|lb|ms):/.test(i.customId) && i.customId !== "help:noop") {
       const last = i.message.editedTimestamp || i.message.createdTimestamp;
