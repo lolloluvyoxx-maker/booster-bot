@@ -2896,7 +2896,7 @@ async function welcomeImage(mem) {
     footL: mem.guild.name, footR: "member #" + n,
   });
 }
-// posts the welcome in every configured channel (ghost = ping then delete it, welcome posted without a ping)
+// Ghost mode deletes the welcome itself after it pings the new member.
 async function runPingOnJoin(mem, cfg) {
   const ids = [...new Set(cfg.channelIds)];
   const res = { sent: [], failed: [], plain: [], ghostLeft: [] };
@@ -2920,29 +2920,29 @@ async function runPingOnJoin(mem, cfg) {
         console.error("[pingonjoin card]", e.code || e.name);
         return null;
       })) : null;
-      // If sending the ghost ping fails, still try the ordinary welcome.
-      const ping = cfg.ghost ? await ch.send({ content: mention, allowedMentions }).catch(() => null) : null;
-      if (ping) {
-        await ping.delete().catch((e) => {
-          if (e.code === 10008) return;
-          console.warn("[pingonjoin ghost cleanup]", id, e.code || e.name);
-          res.ghostLeft.push(id);
-        });
-      }
-      const payload = { content: ping ? text : plainPing, allowedMentions: ping ? { parse: [] } : allowedMentions };
+      const payload = { content: plainPing, allowedMentions };
+      let welcome;
       if (buf) {
-        try { await ch.send({ ...payload, files: [new AttachmentBuilder(buf, { name: "welcome.png" })] }); }
+        try { welcome = await ch.send({ ...payload, files: [new AttachmentBuilder(buf, { name: "welcome.png" })] }); }
         catch (e) {
           // Discord declined the attachment. Retry as text, preserving the ping.
           if (![50013, 40005].includes(e.code)) throw e;
-          await ch.send(payload);
+          welcome = await ch.send(payload);
           res.plain.push(id);
         }
       } else {
-        await ch.send(payload);
+        welcome = await ch.send(payload);
         if (cfg.card) res.plain.push(id);
       }
       res.sent.push(id);
+      if (cfg.ghost) {
+        try { await welcome.delete(); }
+        catch (e) {
+          if (e.code === 10008) return;
+          console.warn("[pingonjoin ghost cleanup]", id, e.code || e.name);
+          res.ghostLeft.push(id);
+        }
+      }
     } catch (e) { console.error("[pingonjoin]", id, e.code || e.name); res.failed.push(id); }
   }));
   return res;
@@ -3004,17 +3004,19 @@ def(["pingonjoin", "joinping", "welcomeping"], P.ManageGuild, async (m, a, p) =>
     const v = pjToggle(a[1]);
     if (v === undefined) return usage(m, p, `pingonjoin ${sub} <on|off>`);
     cfg[sub] = v; save();
-    return ok(m, sub === "card" ? `image card **${v ? "on" : "off"}**` : `ghost ping **${v ? "on" : "off"}** — ${v ? "the ping is deleted right after it's sent" : "the ping stays in the message"}`);
+    return ok(m, sub === "card" ? `image card **${v ? "on" : "off"}**` : `ghost ping **${v ? "on" : "off"}** — ${v ? "the entire welcome is deleted after sending" : "the welcome stays in the channel"}`);
   }
   if (sub === "test") {
     if (!cfg.channelIds.length) return err(m, `set a channel first: ${p}pingonjoin channel #channel`);
     const r = await runPingOnJoin(m.member, cfg);
     const channels = (ids) => ids.map((id) => m.guild.channels.cache.has(id) ? `<#${id}>` : `channel ${id}`).join(" ");
     if (!r.sent.length) return err(m, `couldn't send in ${channels(r.failed) || "any channel"} — check my permissions there`);
+    const removed = cfg.ghost ? r.sent.filter((id) => !r.ghostLeft.includes(id)) : [];
     return ok(m, [`sent a test welcome in ${channels(r.sent)}`,
+      removed.length && `test welcome deleted in ${channels(removed)}`,
       r.failed.length && `unavailable: ${channels(r.failed)}`,
       r.plain.length && `text only (card unavailable): ${channels(r.plain)}`,
-      r.ghostLeft.length && `couldn't delete the ghost ping in ${channels(r.ghostLeft)}`,
+      r.ghostLeft.length && `couldn't delete the test welcome in ${channels(r.ghostLeft)}`,
     ].filter(Boolean).join("\n"));
   }
   if (sub !== "status") return usage(m, p, U);
