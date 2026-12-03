@@ -178,7 +178,7 @@ test("join welcome pings only the member and falls back to text when an attachme
   assert.deepEqual(sends[1].allowedMentions, { parse: [], users: [NINA] });
 });
 
-test("ghost join sends one mention, removes it, and sends the welcome without a ping", async () => {
+test("ghost join sends and deletes the welcome without posting a second message", async () => {
   const f = fixture();
   const calls = [];
   f.guild.channels.cache.set(CHAN, {
@@ -191,9 +191,58 @@ test("ghost join sends one mention, removes it, and sends the welcome without a 
   f.cfg.pingOnJoin = { enabled: true, channelIds: [CHAN], card: false, ghost: true, message: "Welcome {user}" };
   await client.listeners("guildMemberAdd")[0](f.members.get(NINA));
   assert.deepEqual(calls, [
-    { content: `<@${NINA}>`, allowedMentions: { parse: [], users: [NINA] } },
-    "delete", { content: `Welcome <@${NINA}>`, allowedMentions: { parse: [] } },
+    { content: `Welcome <@${NINA}>`, allowedMentions: { parse: [], users: [NINA] } },
+    "delete",
   ]);
+});
+
+test("ghost join deletes the delivered welcome with or without the card", async () => {
+  const f = fixture();
+  const other = "100000000000000006";
+  const deleted = [];
+  for (const id of [CHAN, other]) {
+    f.guild.channels.cache.set(id, {
+      isSendable: () => true,
+      permissionsFor: () => ({ has: () => true }),
+      send: async (payload) => {
+        if (id === other && payload.files) throw Object.assign(new Error("Attachment rejected"), { code: 40005 });
+        return { delete: async () => { deleted.push([id, payload]); } };
+      },
+    });
+  }
+
+  const result = await runPingOnJoin(f.members.get(NINA), {
+    channelIds: [CHAN, other], card: true, ghost: true, message: "Welcome {user}",
+  });
+
+  assert.deepEqual(new Set(result.sent), new Set([CHAN, other]));
+  assert.deepEqual(result.plain, [other]);
+  assert.deepEqual(result.ghostLeft, []);
+  assert.equal(deleted.length, 2);
+  for (const [id, payload] of deleted) {
+    assert.equal(payload.content, `Welcome <@${NINA}>`);
+    assert.deepEqual(payload.allowedMentions, { parse: [], users: [NINA] });
+    assert.equal(payload.files?.[0].name, id === CHAN ? "welcome.png" : undefined);
+  }
+});
+
+test("ghost join reports a welcome left behind when Discord refuses deletion", async () => {
+  const f = fixture();
+  let sends = 0;
+  f.guild.channels.cache.set(CHAN, {
+    isSendable: () => true,
+    send: async () => {
+      sends++;
+      return { delete: async () => { throw Object.assign(new Error("Missing permissions"), { code: 50013 }); } };
+    },
+  });
+  const result = await runPingOnJoin(f.members.get(NINA), {
+    channelIds: [CHAN], card: false, ghost: true, message: "Welcome {user}",
+  });
+  assert.deepEqual(result.sent, [CHAN]);
+  assert.deepEqual(result.ghostLeft, [CHAN]);
+  assert.deepEqual(result.failed, []);
+  assert.equal(sends, 1);
 });
 
 test("live join welcome does not wait for an existing member's level roles", async () => {
