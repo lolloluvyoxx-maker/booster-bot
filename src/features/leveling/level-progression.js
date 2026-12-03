@@ -33,7 +33,8 @@ function progression(guild) {
   const cumulative = level => Number(exact(level));
   const need = level => Number(exact(level+1) - exact(level));
   function levelOf(total) {
-    if (legacy.xpTotal(total) === null) return {level:0, into:0};
+    total = legacy.xpTotal(total);
+    if (total === null) return {level:0, into:0};
     const xp = BigInt(total);
     let low = 0, high = 1;
     while (exact(high) <= xp) high *= 2;

@@ -1,4 +1,5 @@
 const crypto = require("node:crypto");
+const MAX_LEVEL = 10_000;
 const hashes = new Map(); // Only a short digest of the last awarded message, never chat content.
 const defaults = {
   min: 15,
@@ -55,7 +56,7 @@ function amountFor(m, cfg, min, max, words, now) {
     : cfg.boosters === "stack" ? 1 + factors.reduce((sum, n) => sum + (n - 1), 0)
     : (weights.length ? Math.max(...weights) : 1) * channel * boost * bonuses.reduce((product,n)=>product*n,1);
   const base = words === undefined ? min + Math.floor(Math.random() * (max - min + 1)) : max * words;
-  return Math.max(1, Math.round(base * factor));
+  return Math.max(1, Math.round(base * factor * (m.xpFactor ?? 1)));
 }
 function assessActivity(m, cfg, source, now = Date.now()) {
   if (!permitted(m, cfg) || cfg[source].mode === "off") return null;
@@ -167,7 +168,7 @@ function configure(current, args, now = Date.now()) {
   }
   else if (what === "mode" && v.length === 1 && ["random","perword"].includes(v[0]))
     cfg.mode = v[0];
-  else if (what === "maxlevel" && v.length === 1 && int(v[0], 0, 10000))
+  else if (what === "maxlevel" && v.length === 1 && int(v[0], 0, MAX_LEVEL))
     cfg.maxLevel = +v[0];
   else if (["messages","threads","forums","voicetext"].includes(what) && v.length === 1 && ["on","off"].includes(v[0]))
     cfg[what === "voicetext" ? "voiceText" : what] = v[0] === "on";
@@ -201,7 +202,8 @@ function cumulative(l) {
   return 5 * factors.reduce((a, n) => a * n, 1) + 25 * l * (l - 1) + 100 * l;
 }
 const levelOf = (total) => {
-  if (!Number.isSafeInteger(total) || total < 0) return { level: 0, into: 0 };
+  total = xpTotal(total);
+  if (total === null) return { level: 0, into: 0 };
   let low = 0,
     high = 1;
   while (cumulative(high) <= total) high *= 2;
@@ -232,6 +234,7 @@ const xpWait = (g, xp, now) => {
 // give reward roles up to `level`; with remove=true also take away the ones above it
 
 Object.assign(module.exports, {
+  MAX_LEVEL,
   need,
   cumulative,
   levelOf,

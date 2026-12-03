@@ -1,4 +1,16 @@
+const { randomBytes } = require("node:crypto");
 const {progression}=require("./level-progression");
+const {MAX_LEVEL}=require("./levelling");
+
+function announcementText(text, suffix = "") {
+  return text.slice(0, 2000 - suffix.length).replace(/[\uD800-\uDBFF]$/, "") + suffix;
+}
+
+function rewardMentions(ids) {
+  const mentions = ids.slice(0, 50).map(id => `<@&${id}>`).join(", ");
+  return ids.length > 50 ? `${mentions} and ${ids.length - 50} more` : mentions;
+}
+
 module.exports =
   ({
     withXpGuild,
@@ -42,29 +54,37 @@ module.exports =
       if (!existing && settings.adoptRoles && m.member?.id === m.author.id) {
         for (const [key,id] of Object.entries(g.levelRewards || {})) {
           const level=Number(key);
-          if (Number.isInteger(level) && level>adopted && level<=1000 &&
+          if (Number.isInteger(level) && level>adopted && level<=MAX_LEVEL &&
               id !== m.guild.id && m.member.roles?.cache?.has(id) && m.guild.roles?.cache?.has(id)) adopted=level;
         }
       }
       const base = Math.max(previous,cumulative(adopted));
       const before = levelOf(base).level;
       const cap = settings.maxLevel ? cumulative(settings.maxLevel) : Number.MAX_SAFE_INTEGER;
-      // Bound the number of individual announcements an extreme custom
-      // per-word award and low-cost curve can generate from a single event.
+      // Keep the existing event cap and one announcement per crossed level.
       const eventCap = cumulative(before + 100);
-      const gained = Math.max(0,Math.min(Math.max(1,Math.round(eligible.amount*(m.xpFactor ?? 1))), cap - base, eventCap - base));
+      const gained = Math.max(0, Math.min(eligible.amount, cap - base, eventCap - base));
       const amount = base - previous + gained;
       if (amount <= 0) return;
       const destination = g.levelAnnouncements === false ? null : g.levelChannel;
-      const makeAnnouncements = total => Array.from(
-        { length: levelOf(total).level - before },
-        (_, index) => ({
-          id: require("node:crypto").randomBytes(12).toString("hex"),
-          channelId: destination,
-          userId: m.author.id,
-          content: levelAnnouncement(g,m,before + index + 1,total,before).slice(0,2000),
-        }),
-      );
+      const total = previous + amount;
+      const after = levelOf(total).level;
+      const announcements = [];
+      if (destination && after > before) {
+        const rewards = Object.keys(g.levelRewards).map(Number)
+          .filter(level => level > before && level <= after);
+        const replacement = g.rewardMode === "replace" ? Math.max(0, ...rewards) : 0;
+        for (let level = before + 1; level <= after; level++) {
+          const role = g.levelRewards[level];
+          const suffix = role && (!replacement || level === replacement) ? ` · role reward unlocked: <@&${role}>` : "";
+          announcements.push({
+            id: randomBytes(12).toString("hex"),
+            channelId: destination,
+            userId: m.author.id,
+            content: announcementText(levelAnnouncement(g, m, level, total, before), suffix),
+          });
+        }
+      }
       const postgres = getPostgres();
       if (postgres) {
         const accepted = await queueDb(async () => {
@@ -73,7 +93,7 @@ module.exports =
             m.author.id,
             amount,
             seconds * 1000,
-            destination ? makeAnnouncements(Math.min(Number.MAX_SAFE_INTEGER, previous + amount)) : [],
+            announcements,
             previous,
             source,
             adopted,
@@ -92,7 +112,7 @@ module.exports =
         g.xp[m.author.id] = u;
         if (source === "chat") u.last = now;
         else u.activityLast = {...activityLast,[source]:now};
-        u.total = Math.min(Number.MAX_SAFE_INTEGER, previous + amount);
+        u.total = total;
         save();
         const ledger = (getDb().xpLedger ??= []);
         ledger.push(
@@ -102,9 +122,9 @@ module.exports =
             ...(adopted ? {reason:"existing reward role and eligible "+source} : {}),
           }),
         );
-        const pending = destination ? (g.pendingLevelAnnouncements ??= []) : null;
+        const pending = announcements.length ? (g.pendingLevelAnnouncements ??= []) : null;
         const size = pending?.length;
-        if (pending) pending.push(...makeAnnouncements(u.total));
+        if (pending) pending.push(...announcements);
         if (!flushFile()) {
           if (pending) pending.length = size;
           if (!existing) delete g.xp[m.author.id];
@@ -117,8 +137,6 @@ module.exports =
         }
       }
       eligible.accepted();
-      const total = u.total;
-      const after = levelOf(total).level;
       return { u, before, after, total, destination };
     });
     if (!earned) return;
@@ -152,12 +170,12 @@ module.exports =
         });
         // Configured channels use the persisted queue, independently of role requests.
         if (destination || g.levelAnnouncements === false || (!leveledUp && !added.length) || !m.channel.send) return;
-        const bonus = added.length ? ` you earned ${added.map(id=>`<@&${id}>`).join(", ")}.` : "";
-        const first = leveledUp ? before+1 : after;
+        const bonus = added.length ? ` you earned ${rewardMentions(added)}.` : "";
+        const first = leveledUp ? before + 1 : after;
         for (let level=first;level<=after;level++) {
           const text = leveledUp ? levelAnnouncement(g,m,level,total,before) : `<@${m.author.id}>`;
           try {
-            await m.channel.send({content:(text+(level===after?bonus:"")).slice(0,2000),allowedMentions:{parse:[]}});
+            await m.channel.send({content:announcementText(text, level === after ? bonus : ""),allowedMentions:{parse:[]}});
           } catch (e) { console.error("[level announcement]",e.code||e.name); }
         }
       }

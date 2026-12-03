@@ -204,7 +204,13 @@ Existing installations continue periodic role reconciliation until explicitly op
 
 <!-- coderabbit-ai-generated-section:v1:c50724b079ebccb5541ba616c211569c380230463483d7c6d3692da699a5a0f6 -->
 
-- Set a dedicated announcement channel with `,levelchannel #levels`. Every level crossed by a chat XP award gets its own message. When a channel is configured, pending messages are saved with XP and retried there instead of being posted in chat. If the channel is deleted or the bot loses permission, fix the permissions or set a new channel to resume delivery. The default chat destination (or `,levelchannel here`) still sends to the originating channel without a persistent retry queue. Sync and imports do not generate chat level-up announcements.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:c3ad13a58b21c640e0b3191ab58956bbbc264015571d08513458fabede02a916 -->
+
+- Set a dedicated announcement channel with `,levelchannel #levels`. Every level crossed by a chat XP award gets its own message. When a channel is configured, pending messages are saved with XP and retried there instead of being posted in chat. If the channel is deleted or the bot loses permission, fix the permissions or set a new channel to resume delivery. The default chat destination (or `,levelchannel here`) still sends to the originating channel without a persistent retry queue. Sync and imports do not generate chat level-up announcements. Mapped reward roles appear as unlocks in the queued announcement; Discord role assignment is handled and retried separately.
+
+<!-- /coderabbit-ai-generated:v1 -->
 - A rejected payload (invalid content or Discord AutoMod) remains in the queue and is retried after five minutes. Other announcements can be sent meanwhile. Channel-wide errors, including lost permissions, pause the delivery loop and are retried separately. The logs distinguish `[level announcement deferred]` (individual payload) from `[level announcement pending]` (delivery interrupted).
 
 <!-- /coderabbit-ai-generated:v1 -->
@@ -286,7 +292,13 @@ Start the bot with `npm start`. Chat, reactions and voice all write through the 
 
 <!-- /coderabbit-ai-generated:v1 -->
 
-- Attach a CSV or JSON export and use `,lbread preview`, then `,lbread apply` to save. Include `user_id` and either `xp` or `level` (or both); JSON IDs must be strings. JSON arrays, `players` / `users` arrays, and maps keyed by Discord ID are supported. Imports are limited to current human members. The stored result is the highest of the existing XP, imported XP and the threshold for the exported level under this server's curve.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:fa709d8cd045392542ff1a712c303dd58907cb59f394e6e3acd9b656dad52e00 -->
+
+- Attach a CSV or JSON export and use `,lbread preview`, then `,lbread apply` to save. Include `user_id` and either `xp` or `level` (or both); JSON IDs must be strings. JSON arrays, `players` / `users` arrays, and maps keyed by Discord ID are supported. Imports are limited to current human members. The stored result is the highest of the existing XP, imported XP and the threshold for the exported level under this server's curve. In a roster CSV, `role_level` can supply an estimated minimum for a member without an existing XP record when both XP and level are blank. An XP or level record takes priority over a role estimate.
+
+<!-- /coderabbit-ai-generated:v1 -->
 - Enable `,levelling config adoptroles on` to pick up the highest mapped reward role on the first eligible activity of a member without an XP record. It does not send historical level-up notices. It is off by default; use `,levelling sync` to review or recover existing records in bulk.
 - Use `,levelling config bonus global 1.5 60` for a one-hour server bonus, or `,levelling config bonus user @member 2 30` for a member. Role and channel targets work the same way. Omit minutes for a permanent bonus; replace the multiplier with `off` to delete it. Existing stacking modes still apply. Rules for a category also cover its channels and their threads.
 - Existing level-up templates also accept `{level.previous}` and `{server.name}`. Use the existing level channel and template commands to configure notifications.

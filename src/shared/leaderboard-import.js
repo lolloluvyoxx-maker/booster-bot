@@ -1,3 +1,4 @@
+const { MAX_LEVEL } = require("../features/leveling/levelling");
 const MOD_KINDS = "ban|unban|kick|timeout|untimeout|mute|unmute|warn|softban|purge|note|jail";
 const COUNT = String.raw`(?:\d{1,3}(?:[,. ]\d{3})+|\d+)`;
 const MAX_TOTAL_XP = Number.MAX_SAFE_INTEGER;
@@ -111,7 +112,7 @@ function parseXpRows(texts) {
       if (!match) { bad = true; continue; }
       const label = (match[1] || match[4]).toLowerCase();
       const key = /xp/.test(label) ? "total" : label;
-      const n = count(match[2] || match[3], key === "level" ? 1000 : MAX_TOTAL_XP);
+      const n = count(match[2] || match[3], key === "level" ? MAX_LEVEL : MAX_TOTAL_XP);
       if (n === null || Object.hasOwn(fields, key)) bad = true;
       fields[key] = n;
     }

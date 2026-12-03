@@ -27,6 +27,9 @@ test("CSV and JSON exports accept supported formats and keep snowflake IDs exact
   assert.deepEqual(parsed.rows,[{name:id,total:1000}]);
   assert.equal(parsed.invalid.length,2);
   assert.throws(()=>parseLevelFile('user_id,xp\n"unfinished',"test.csv",floor),/quoted/);
+  assert.deepEqual(parseLevelFile(
+    `user_id,total_xp,level,role_level\n${id},,,1001\n${other},20,,12`, "roster.csv", floor,
+  ), {rows:[{name:id,total:floor(1001),roleLevel:1001},{name:other,total:20}],invalid:[]});
 });
 
 test("a time-limited bonus applies to the intended member and category restrictions include threads",()=>{

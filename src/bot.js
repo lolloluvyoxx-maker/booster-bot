@@ -1062,7 +1062,7 @@ const pushSnipe = (map, ch, v) => {
 };
 
 // leveling math
-const {need,cumulative,levelOf,xpOf,xpCooldown,xpTotal,xpWait}=require("./features/leveling/levelling");
+const {MAX_LEVEL,need,cumulative,levelOf,xpOf,xpCooldown,xpTotal,xpWait}=require("./features/leveling/levelling");
 const {policy,assess,assessActivity,configure,channelChain}=require("./features/leveling/levelling");
 const {progression,parseCurve}=require("./features/leveling/level-progression");
 const {desiredChanges,nextRetry}=require("./features/leveling/reward-reconcile");
@@ -1114,7 +1114,8 @@ function levelAnnouncement(g, m, level, total, previous = level - 1) {
     "server.name":m.guild.name,
     "user.xp":Math.min(need(level)-1,Math.max(0,total-cumulative(level))),
     "user.required_xp":need(level) };
-  return g.levelMessage.replace(/\{([a-z._]+)\}/gi, (token,key) => Object.hasOwn(values,key.toLowerCase()) ? values[key.toLowerCase()] : token);
+  const template = typeof g.levelMessage === "string" && g.levelMessage.trim() ? g.levelMessage : DEFAULTS().levelMessage;
+  return template.replace(/\{([a-z._]+)\}/gi, (token,key) => Object.hasOwn(values,key.toLowerCase()) ? values[key.toLowerCase()] : token);
 }
 // leaderboard / rank order: only members still in the server with xp
 const rosterRequests = new WeakMap();
@@ -2133,9 +2134,16 @@ def(["leveling", "levelling"], P.ManageGuild, async (m, a, p) => {
     const next=configure(policy(g),a.slice(1));if(!next)return usage(m,p,"levelling config <setting> — see README");
     g.xpPolicy=next;save();await durable();return ok(m,"XP configuration saved");
   }
-  if(v==="doctor")return say(m,["Storage: "+(postgres?"PostgreSQL":"local file"),"XP enabled: "+g.leveling,
-    "Manage Roles: "+!!m.guild.members.me?.permissions?.has(P.ManageRoles),"Unmanageable reward levels: "+(Object.entries(g.levelRewards).filter(([,id])=>!m.guild.roles.cache.get(id)?.editable).map(([n])=>n).join(", ")||"none"),
-    "Pending role retries: "+Object.values(g.xp).filter(u=>u.rewardRetry).length].join("\n"));
+  if(v==="doctor") {
+    const channel = g.levelChannel && (m.guild.channels.cache.get(g.levelChannel) ||
+      await m.guild.channels.fetch?.(g.levelChannel).catch(() => null));
+    const status = g.levelAnnouncements === false ? "paused" : !g.levelChannel ? "activity channel" :
+      `<#${g.levelChannel}> · ${channel ? joinChannelError(m, channel) ?? "send permissions available" : "channel unavailable"}`;
+    return say(m,["Storage: "+(postgres?"PostgreSQL":"local file"),"XP enabled: "+g.leveling,
+      "Maximum organic level: "+(policy(g).maxLevel || "unlimited"),"Announcements: "+status,
+      "Manage Roles: "+!!m.guild.members.me?.permissions?.has(P.ManageRoles),"Unmanageable reward levels: "+(Object.entries(g.levelRewards).filter(([,id])=>!m.guild.roles.cache.get(id)?.editable).map(([n])=>n).join(", ")||"none"),
+      "Pending role retries: "+Object.values(g.xp).filter(u=>u.rewardRetry).length].join("\n"));
+  }
   if (v === "sync") {
     const args = a.slice(1);
     if (args.length === 1 && args[0].toLowerCase() === "cancel") {
@@ -2235,7 +2243,7 @@ def("levelreward", P.ManageGuild, async (m, a, p) => {
   if (sub === "add" || sub === "map") {
     const lvl = /^[1-9]\d*$/.test(a[1] || "") ? Number(a[1]) : NaN;
     const role = getRole(m, a.slice(2).join(" "));
-    if (!lvl || lvl < 1 || lvl > 1000 || !role) return usage(m, p, `levelreward ${sub} <level> <@role>`);
+    if (!lvl || lvl < 1 || lvl > MAX_LEVEL || !role) return usage(m, p, `levelreward ${sub} <level 1–${MAX_LEVEL}> <@role>`);
     if(privilegedRole(role))return err(m,"privileged roles cannot be level rewards");
     if (role.id === m.guild.id) return err(m, "the everyone role cannot represent a level");
     if (Object.entries(g.levelRewards).some(([level, id]) => id === role.id && Number(level) !== lvl)) {
@@ -2251,6 +2259,10 @@ def("levelreward", P.ManageGuild, async (m, a, p) => {
     const me = m.guild.members.me;
     if (role.managed || (me && role.position >= me.roles.highest.position)) return err(m, "i can't give that role — it's managed or above my highest role");
     g.levelRewards[lvl] = role.id; save();
+    if (g.rewardMode === "replace") {
+      void reconcileRewards(m.guild).catch(e => console.error("[level reward]", e.code || e.name));
+      return ok(m, `level **${lvl}** → **${role.name}** · checking members' highest eligible rewards`);
+    }
     let n = 0;
     for (const [uid, u] of Object.entries(g.xp)) {
       if (progression(g).levelOf(xpTotal(u.total)).level < lvl) continue;
@@ -2297,7 +2309,7 @@ def(["leaderboard", "lb"], null, async (m) => {
 function currentLevelRole(mem, g) {
   return Object.entries(g.levelRewards)
     .map(([lvl, roleId]) => ({ level: Number(lvl), role: mem.roles.cache.get(roleId) }))
-    .filter(({ level, role }) => Number.isInteger(level) && level > 0 && level <= 1000 && role)
+    .filter(({ level, role }) => Number.isInteger(level) && level > 0 && level <= MAX_LEVEL && role)
     .sort((a, b) => b.level - a.level)[0];
 }
 
@@ -2313,7 +2325,7 @@ function xpMember(members, key) {
 function xpFromRow(row,g) {
   const {levelOf,need,cumulative}=progression(g);
   if (row.total !== undefined) {
-    return row.total > 1_000_000_000_000 || (row.level !== undefined && levelOf(row.total).level !== row.level) ? null : row.total;
+    return row.level !== undefined && levelOf(row.total).level !== row.level ? null : row.total;
   }
   if ((row.progress ?? 0) >= need(row.level)) return null;
   return cumulative(row.level) + (row.progress ?? 0);
@@ -2412,16 +2424,16 @@ def("lbread", P.ManageGuild, async (m, a, p) => {
     for (const mem of members.values()) {
       if (mem.user.bot || Object.hasOwn(g.xp, mem.id)) continue;
       const held = currentLevelRole(mem, g);
-      if (held) rows.set(mem.id, { mem, total: progression(g).cumulative(held.level), held, estimated: true });
+      if (held) rows.set(mem.id, { mem, total: progression(g).cumulative(held.level), held, estimated: true, roleLevel: held.level });
     }
   } else {
     for (const r of parsed.rows) {
       const mem = xpMember(members, r.name), total = fileCurve === undefined ? xpFromRow(r,g) : r.total;
       if (!mem || mem.user.bot || total === null) { skipped.push(r.name); continue; }
       const previous = rows.get(mem.id);
-      const estimated = r.total === undefined && r.progress === undefined;
+      const estimated = r.roleLevel !== undefined || (r.total === undefined && r.progress === undefined);
       if (previous && previous.total !== total) conflicts.add(mem.id);
-      if (!previous || !estimated) rows.set(mem.id, { mem, total, held: currentLevelRole(mem, g), estimated });
+      if (!previous || !estimated) rows.set(mem.id, { mem, total, held: currentLevelRole(mem, g), estimated, roleLevel: r.roleLevel });
     }
     for (const id of conflicts) { skipped.push(rows.get(id).mem.displayName); rows.delete(id); }
   }
@@ -2440,7 +2452,7 @@ def("lbread", P.ManageGuild, async (m, a, p) => {
           rows.delete(id); skipped.push(r.mem.displayName); continue;
         }
         r.total=Math.max(total,r.total);
-        if (r.total>total || !old) next[id]={last:0,...old,total:r.total};
+        if (r.total>total || !old) next[id]={last:0,...old,total:r.total,...(r.roleLevel ? {syncedRewardLevel:r.roleLevel} : {})};
       }
       if (rows.size) await commitXp(m.guild.id,g,next,{source:"import",actor:m.author.id});
       return false;
@@ -2494,7 +2506,7 @@ def("setlevel", P.ManageGuild, async (m, a, p) => {
   const mem = await getMember(m, a[0], {strict:true});
   const lvl = /^\d+$/.test(a[1]) ? Number(a[1]) : NaN;
   if (!mem || isNaN(lvl) || lvl < 0) return usage(m, p, "setlevel <@user> <level>");
-  if (lvl > 1000) return err(m, "max level is 1000");
+  if (lvl > MAX_LEVEL) return err(m, `max level is ${MAX_LEVEL}`);
   if (mem.user.bot) return err(m,"bots cannot receive xp");
   return withRewardMember(m.guild.id,mem.id,async()=>{
     const g=G(m.guild.id);
@@ -3687,7 +3699,7 @@ function deliverLevelAnnouncements(guild) {
           await channel.send({content:entry.content,allowedMentions,nonce:entry.id,enforceNonce:true});
         } catch(e) {
           // These errors refer to this payload, not the availability of the channel.
-          if (![50035,200000].includes(Number(e.code))) throw e;
+          if (![50006,50035,200000].includes(Number(e.code))) throw e;
           const retryAt=Date.now()+300000;
           if(postgres) await postgres.deferLevelAnnouncement(guild.id,entry.id,retryAt);
           else {entry.retryAt=retryAt;save();if(!flushFile())throw new Error("Could not defer level announcement");}
