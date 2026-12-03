@@ -1,9 +1,10 @@
 const { LevelSyncError } = require("./level-sync");
+const {MAX_LEVEL}=require("./levelling");
 
 const PAGE_SIZE = 100;
 const ID = /^\d{15,20}$/;
-const MARKER = /\bhas[ \t]+reached[ \t]+(?:lvl|level)\b/gi;
-const ANNOUNCEMENT = /^(?:\*\*)?<@!?(\d{15,20})>(?:\*\*)?[ \t]*has[ \t]+reached[ \t]+(?:lvl|level)[ \t]+(?:\*\*([1-9]\d*)\*\*|([1-9]\d*)(?!\*))(?![\w]|[.,]\d)/i;
+const MARKER = /\breached[ \t]+(?:lvl|level)\b/gi;
+const ANNOUNCEMENT = /^(?:\*\*)?<@!?(\d{15,20})>(?:\*\*)?[ \t]*(?:has[ \t]+)?reached[ \t]+(?:lvl|level)[ \t]+(?:\*\*([1-9]\d*)\*\*|([1-9]\d*)(?!\*))(?![\w]|[.,]\d)/i;
 
 function* componentTexts(components, depth = 0) {
   if (depth > 5 || !Array.isArray(components)) return;
@@ -56,7 +57,7 @@ async function readLevelHistory({ publisher, listPage, signal, progress }) {
           if (!markers.length) continue;
           const match = markers.length === 1 ? ANNOUNCEMENT.exec(line) : null;
           const level = Number(match?.[2] ?? match?.[3]);
-          if (!match || !Number.isSafeInteger(level) || level < 1 || level > 1_000) {
+          if (!match || !Number.isSafeInteger(level) || level < 1 || level > MAX_LEVEL) {
             stats.invalid++;
             if (stats.invalidMessages.length < 5 && !stats.invalidMessages.includes(id)) stats.invalidMessages.push(id);
             continue;

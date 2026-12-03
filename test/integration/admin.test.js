@@ -943,6 +943,42 @@ test("level announcements allow only the levelled member's mention, including af
   assert.deepEqual(posted[1].allowedMentions,{parse:[]});
 });
 
+test("a large award preserves per-level delivery and announces only the highest replacement reward", async () => {
+  const f = fixture(), dest = "100000000000000051", sent = [];
+  const member = f.members.get(ALEX);
+  Object.assign(f.cfg, { leveling:true, levelChannel:dest, rewardMode:"replace", levelRewards:{99:CHAN,100:ROLE},
+    xpCurve:{name:"constant",percent:1}, xpPolicy:{mode:"perword",min:1000,max:1000} });
+  f.guild.channels.cache.set(dest, {isSendable:()=>true,send:async payload=>sent.push(payload)});
+  member.roles.add = async id => member.roles.cache.set(id, {});
+
+  await client.listeners("messageCreate")[0]({...f.msg,content:"three qualifying words"});
+  assert.equal(f.cfg.xp[ALEX].total, 1000);
+  assert.deepEqual([...member.roles.cache.keys()], [ROLE]);
+  assert.equal(sent.length, 100);
+  assert.match(sent.at(-1).content, /level \*\*100\*\*/);
+  assert.match(sent.at(-1).content, new RegExp(`<@&${ROLE}>`));
+  assert.ok(sent.slice(0,-1).every(({content}) => !content.includes("<@&")));
+  assert.deepEqual(sent.at(-1).allowedMentions, {parse:[],users:[ALEX]});
+});
+
+test("a failed role grant does not block a dedicated level-up or falsely claim the role was granted", async () => {
+  const f = fixture(), dest = "100000000000000051", sent = [];
+  const member = f.members.get(ALEX);
+  Object.assign(f.cfg, {leveling:true,levelChannel:dest,levelMessage:null,levelRewards:{1:ROLE},xpPolicy:{min:100,max:100}});
+  f.guild.channels.cache.set(dest,{isSendable:()=>true,send:async payload=>sent.push(payload)});
+  member.roles.add = async () => { throw Object.assign(Error("denied"), {code:50013}); };
+
+  await client.listeners("messageCreate")[0]({...f.msg,content:"ordinary chat"});
+  assert.equal(f.cfg.xp[ALEX].total, 100);
+  assert.equal(f.cfg.xp[ALEX].rewardRetry, true);
+  assert.match(sent[0].content, new RegExp(`role reward unlocked: <@&${ROLE}>`));
+  assert.equal(member.roles.cache.has(ROLE), false);
+  member.roles.add = async id => member.roles.cache.set(id, {});
+  await require("../../index").reconcileRewards(f.guild);
+  assert.equal(member.roles.cache.has(ROLE), true);
+  assert.equal(sent.length, 1);
+});
+
 test("a rejected individual announcement stays queued without holding up later members", async t => {
   const {deliverLevelAnnouncements}=require("../../index");
   const f=fixture(), dest="100000000000000051", sent=[];
@@ -954,7 +990,7 @@ test("a rejected individual announcement stays queued without holding up later m
   ];
   let valid=false;
   f.guild.channels.cache.set(dest,{isSendable:()=>true,send:async p=>{
-    if(p.nonce==="first" && !valid)throw Object.assign(Error("invalid form"),{code:50035});
+    if(p.nonce==="first" && !valid)throw Object.assign(Error("empty message"),{code:50006});
     sent.push(p.nonce);
   }});
   await deliverLevelAnnouncements(f.guild);

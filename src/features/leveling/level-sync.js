@@ -1,3 +1,4 @@
+const {MAX_LEVEL}=require("./levelling");
 const PAGE_SIZE = 1_000;
 const SNOWFLAKE = /^\d{1,20}$/;
 
@@ -12,7 +13,7 @@ function rewardMapping(guild, rewards, cumulative, allowEmpty = false) {
   const byRole = new Map();
   for (const [key, id] of entries) {
     const level = Number(key);
-    if (!/^[1-9]\d*$/.test(key) || level > 1_000 || typeof id !== "string" || id === guild.id || !guild.roles.cache.has(id)) {
+    if (!/^[1-9]\d*$/.test(key) || level > MAX_LEVEL || typeof id !== "string" || id === guild.id || !guild.roles.cache.has(id)) {
       throw new LevelSyncError(`The reward configured for level ${key} is invalid or its role was deleted. Fix it before syncing.`);
     }
     if (byRole.has(id)) throw new LevelSyncError(`One role is configured for both level ${byRole.get(id).level} and level ${level}. Give each level role one mapping before syncing.`);

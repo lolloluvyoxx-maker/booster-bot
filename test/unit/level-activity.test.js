@@ -1,7 +1,7 @@
 const {test}=require("node:test");
 const assert=require("node:assert/strict");
 const {createActivity}=require("../../src/features/leveling/level-activity");
-const {policy,assess}=require("../../src/features/leveling/levelling");
+const {policy,assess,assessActivity}=require("../../src/features/leveling/levelling");
 const {parseCurve,progression}=require("../../src/features/leveling/level-progression");
 
 test("all three curves round each target level before summing, with stable boundaries",()=>{
@@ -21,6 +21,10 @@ test("all three curves round each target level before summing, with stable bound
   }
   assert.equal(progression({}).cumulative(1),100);
   assert.equal(progression({xpCurve:parseCurve("linear","0.5")}).need(9),538);
+  for (const xpCurve of [undefined, parseCurve("linear")]) {
+    const { cumulative, levelOf } = progression({ xpCurve });
+    assert.deepEqual(levelOf(String(cumulative(1001) + 2)), { level: 1001, into: 2 });
+  }
 });
 
 test("flat is an alias for constant, including its multiplier and XP thresholds",()=>{
@@ -56,6 +60,12 @@ test("reaction rewards use actual eligible members, ignoring bots and self react
   await activity.reactionAdd(r,{id:"receiver"});
   await activity.reactionAdd(r,{id:"other",bot:true});
   assert.deepEqual(awards,[["giver","reaction"],["receiver","reaction"]]);
+});
+
+test("voice anti-afk and channel multipliers round together", () => {
+  const settings = policy({xpPolicy:{voice:{mode:"on",min:3,max:3},channel:{voice:1.5}}});
+  const voice = {author:{id:"member"},channel:{id:"voice"},xpFactor:0.5};
+  assert.equal(assessActivity(voice, settings, "voice").amount, 2);
 });
 
 test("voice XP waits for the configured quorum, excludes muted members, and resets on movement",async()=>{

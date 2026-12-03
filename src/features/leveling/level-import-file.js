@@ -1,3 +1,4 @@
+const {MAX_LEVEL}=require("./levelling");
 const idPattern = /^\d{15,20}$/;
 const idKeys = ["user_id", "userid", "id", "user"];
 const xpKeys = ["total_xp", "totalxp", "xp", "exp"];
@@ -35,14 +36,15 @@ function parseLevelFile(text, filename, cumulative) {
     return key === undefined ? undefined : row[key];
   };
   let invalid = 0;
-  function push(id, xp, level) {
+  function push(id, xp, level, roleLevel) {
     const hasXP = xp !== "" && xp != null, hasLevel = level !== "" && level != null;
+    const estimated = !hasXP && !hasLevel && roleLevel !== "" && roleLevel != null;
     const total = hasXP ? integer(xp, Number.MAX_SAFE_INTEGER) : 0;
-    const tier = hasLevel ? integer(level, 10000) : 0;
+    const tier = hasLevel || estimated ? integer(estimated ? roleLevel : level, MAX_LEVEL) : 0;
     // Snowflakes in JSON must be strings, to avoid rounding to another member.
-    if (typeof id !== "string" || !idPattern.test(id.trim()) || (!hasXP && !hasLevel) ||
+    if (typeof id !== "string" || !idPattern.test(id.trim()) || (!hasXP && !hasLevel && !estimated) ||
         total === null || tier === null) { invalid++; return; }
-    rows.push({name:id.trim(),total:Math.max(total,cumulative(tier))});
+    rows.push({name:id.trim(),total:Math.max(total,cumulative(tier)),...(estimated ? {roleLevel:tier} : {})});
   }
   if (/\.json$/i.test(filename)) {
     const data = JSON.parse(clean);
@@ -65,8 +67,8 @@ function parseLevelFile(text, filename, cumulative) {
     const delimiter = [",",";","\t"].find(c => lines[0].includes(c)) || ",";
     const headers = csvFields(lines[0],delimiter).map(value=>value.trim().toLowerCase());
     const hasHeader = !idPattern.test(headers[0]);
-    const columns = hasHeader ? [validKey(headers,idKeys),validKey(headers,xpKeys),validKey(headers,levelKeys)] : [0,1,2];
-    if (columns[0]<0 || (columns[1]<0 && columns[2]<0)) throw new Error("expected user_id and xp or level");
+    const columns = hasHeader ? [validKey(headers,idKeys),validKey(headers,xpKeys),validKey(headers,levelKeys),headers.indexOf("role_level")] : [0,1,2];
+    if (columns[0]<0 || columns.slice(1).every(index=>index<0)) throw new Error("expected user_id and xp or level");
     for (const line of lines.slice(hasHeader ? 1 : 0)) {
       const fields=csvFields(line,delimiter);
       push(...columns.map(index=>fields[index]));
@@ -74,7 +76,11 @@ function parseLevelFile(text, filename, cumulative) {
   }
   // Keep the largest effective total if an export contains multiple rows for a member.
   const highest = new Map();
-  for (const row of rows) if (row.total > (highest.get(row.name)?.total ?? -1)) highest.set(row.name,row);
+  for (const row of rows) {
+    const prior = highest.get(row.name);
+    if (!prior || (row.roleLevel === undefined && prior.roleLevel !== undefined) ||
+        ((row.roleLevel === undefined) === (prior.roleLevel === undefined) && row.total > prior.total)) highest.set(row.name,row);
+  }
   return {rows:[...highest.values()],invalid:Array(invalid).fill("invalid file row")};
 }
 

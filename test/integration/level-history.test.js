@@ -27,7 +27,7 @@ test("history reaches the oldest page and reads only verified publisher mentions
       announce(7, `<@${A}> has reached lvl 600`, { author: { id: DJK, bot: false } }),
     ],
     [
-      announce(4, "", { embeds: [{ description: `**<@!${A}>** has reached level **21**`, fields: [{ value: `<@${C}> has reached lvl 8` }] }] }),
+      announce(4, "", { embeds: [{ description: `**<@!${A}>** has reached level **21**`, fields: [{ value: `<@${C}> reached level **1001**` }] }] }),
       announce(5, `> <@${A}> has reached lvl 70\n\`\`\`\n<@${A}> has reached lvl 71\n\`\`\``),
       announce(3, "", { components: [{ type: 17, components: [{ type: 10, content: `<@${A}> has reached lvl 25` }] }] }),
     ],
@@ -42,7 +42,7 @@ test("history reaches the oldest page and reads only verified publisher mentions
   assert.equal(result.authored, 4);
   assert.equal(result.announcements, 5);
   assert.equal(result.invalid, 0);
-  assert.deepEqual(new Map(result.levels), new Map([[A, 25], [B, 30], [C, 8]]));
+  assert.deepEqual(new Map(result.levels), new Map([[A, 25], [B, 30], [C, 1001]]));
 });
 
 test("ambiguous names, decimals, huge values and multiple claims cannot become XP", async () => {
@@ -50,7 +50,7 @@ test("ambiguous names, decimals, huge values and multiple claims cannot become X
     announce(9, "@Example has reached lvl 5"),
     announce(8, `<@${A}> has reached lvl 20.5`),
     announce(7, `<@${A}> has reached lvl **20**.5`),
-    announce(6, `<@${A}> has reached lvl 1001`),
+    announce(6, `<@${A}> has reached lvl 10001`),
     announce(5, `<@${A}> has reached lvl 9 <@${B}> has reached lvl 10`),
     announce(4, ""),
   ];
