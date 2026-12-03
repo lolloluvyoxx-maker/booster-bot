@@ -2874,6 +2874,9 @@ function joinChannelError(m, ch) {
   if (!ch?.isSendable?.()) return "choose a channel that can receive messages";
   return checkChannel(m, ch, ["ViewChannel", ch.isThread?.() ? "SendMessagesInThreads" : "SendMessages"]);
 }
+async function fetchJoinChannel(guild, id) {
+  return guild.channels.cache.get(id) ?? await guild.channels.fetch?.(id);
+}
 // migrates the old single `channelId` into the new `channelIds` list
 function pjCfg(gid) {
   const c = G(gid).pingOnJoin;
@@ -2899,27 +2902,35 @@ async function runPingOnJoin(mem, cfg) {
   const res = { sent: [], failed: [], plain: [], ghostLeft: [] };
   if (!ids.length) return res;
   const mention = `<@${mem.id}>`;
-  const text = joinText(cfg, mem);
-  const plainPing = text.includes(mention) || text.includes(`<@!${mem.id}>`) ? text : `${mention} ${text}`;
+  const text = joinText(cfg, mem).slice(0, 2000);
+  const plainPing = text.includes(mention) || text.includes(`<@!${mem.id}>`) ? text : `${mention} ${text}`.slice(0, 2000);
   const allowedMentions = { parse: [], users: [mem.id] };
-  const chans = ids.map((id) => [id, mem.guild.channels.cache.get(id)]);
-  const needsCard = (ch) => cfg.card && ch?.isSendable?.() &&
-    (mem.guild.members.me ? ch.permissionsFor(mem.guild.members.me)?.has(P.AttachFiles) : true);
-  let buf = null;
-  if (chans.some(([, ch]) => needsCard(ch))) {
-    try { buf = await welcomeImage(mem); } catch (e) { console.error("[pingonjoin card]", e.message); }
-  }
-  await Promise.all(chans.map(async ([id, ch]) => {
-    if (!ch?.isSendable?.()) { res.failed.push(id); return; }
-    let ping = null;
+  let card;
+  await Promise.all(ids.map(async (id) => {
     try {
-      // If sending the ghost ping fails, still try the ordinary welcome.
-      if (cfg.ghost) ping = await ch.send({ content: mention, allowedMentions }).catch(() => null);
-      if (ping) {
-        await ping.delete().catch((e) => { if (e.code !== 10008) res.ghostLeft.push(id); });
+      const ch = await fetchJoinChannel(mem.guild, id);
+      if (!ch?.isSendable?.()) {
+        console.warn("[pingonjoin]", id, "channel unavailable");
+        res.failed.push(id);
+        return;
       }
-      const payload = { content: (ping ? text : plainPing).slice(0, 2000), allowedMentions: ping ? { parse: [] } : allowedMentions };
-      if (buf && needsCard(ch)) {
+      const me = mem.guild.members.me;
+      const needsCard = cfg.card && (!me || ch.permissionsFor?.(me)?.has(P.AttachFiles));
+      const buf = needsCard ? await (card ??= welcomeImage(mem).catch((e) => {
+        console.error("[pingonjoin card]", e.code || e.name);
+        return null;
+      })) : null;
+      // If sending the ghost ping fails, still try the ordinary welcome.
+      const ping = cfg.ghost ? await ch.send({ content: mention, allowedMentions }).catch(() => null) : null;
+      if (ping) {
+        await ping.delete().catch((e) => {
+          if (e.code === 10008) return;
+          console.warn("[pingonjoin ghost cleanup]", id, e.code || e.name);
+          res.ghostLeft.push(id);
+        });
+      }
+      const payload = { content: ping ? text : plainPing, allowedMentions: ping ? { parse: [] } : allowedMentions };
+      if (buf) {
         try { await ch.send({ ...payload, files: [new AttachmentBuilder(buf, { name: "welcome.png" })] }); }
         catch (e) {
           // Discord declined the attachment. Retry as text, preserving the ping.
@@ -2948,7 +2959,8 @@ def(["pingonjoin", "joinping", "welcomeping"], P.ManageGuild, async (m, a, p) =>
   const U = "pingonjoin [on|off|channel #ch…|channel remove #ch|message <text|reset>|card <on|off>|ghost <on|off>|test]";
   if (sub === "on" || sub === "enable") {
     if (!cfg.channelIds.length) return err(m, `set a channel first: ${p}pingonjoin channel #channel`);
-    if (!cfg.channelIds.some((id) => !joinChannelError(m, m.guild.channels.cache.get(id)))) {
+    const channels = await Promise.all(cfg.channelIds.map((id) => fetchJoinChannel(m.guild, id).catch(() => null)));
+    if (!channels.some((ch) => !joinChannelError(m, ch))) {
       return err(m, "i can't post in any configured welcome channel. Check the channels and permissions first.");
     }
     cfg.enabled = true; save(); return ok(m, "ping on join **enabled**");
@@ -2963,8 +2975,9 @@ def(["pingonjoin", "joinping", "welcomeping"], P.ManageGuild, async (m, a, p) =>
     if (!rest.length) return usage(m, p, mode === "remove" ? "pingonjoin channel remove <#channel>" : "pingonjoin channel <#channel…>");
     const picked = new Set();
     for (const tok of rest) {
-      const ch = getChannel(m, tok);
-      const id = ch?.id || (mode === "remove" ? idOf(tok) : "");
+      const inputId = idOf(tok);
+      const ch = mode === "add" && inputId ? await fetchJoinChannel(m.guild, inputId).catch(() => null) : getChannel(m, tok);
+      const id = ch?.id || (mode === "remove" ? inputId : "");
       if (!id) return err(m, `couldn't find ${tok}`);
       if (mode === "add") { const bad = joinChannelError(m, ch); if (bad) return err(m, bad); }
       picked.add(id);
@@ -3861,13 +3874,15 @@ async function grantJoinedPerks(mem) {
 }
 client.on("guildMemberAdd", async (mem) => {
   const perks = grantJoinedPerks(mem);
+  const welcome = (async () => {
+    const cfg = pjCfg(mem.guild.id);
+    if (cfg.enabled && cfg.channelIds.length) await runPingOnJoin(mem, cfg);
+  })().catch((e) => console.error("[pingonjoin]", e.code || e.name));
   try {
     if(mem.premiumSince) await queueBoost(mem,true,{notify:false});
     await membership(mem,true);
     await reconcileRewardMember(mem.guild,mem.id,mem,true);
-    const cfg = pjCfg(mem.guild.id);
-    if (cfg.enabled && cfg.channelIds.length) runPingOnJoin(mem, cfg).catch((e) => console.error("[pingonjoin]", e.message));
-  } finally { await perks; }
+  } finally { await Promise.all([perks, welcome]); }
 });
 
 client.on("messageDelete", (m) => {

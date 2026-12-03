@@ -190,12 +190,104 @@ test("ghost join sends one mention, removes it, and sends the welcome without a 
   });
   f.cfg.pingOnJoin = { enabled: true, channelIds: [CHAN], card: false, ghost: true, message: "Welcome {user}" };
   await client.listeners("guildMemberAdd")[0](f.members.get(NINA));
-  // The event starts welcome delivery independently of the booster lookup.
-  await new Promise(setImmediate);
   assert.deepEqual(calls, [
     { content: `<@${NINA}>`, allowedMentions: { parse: [], users: [NINA] } },
     "delete", { content: `Welcome <@${NINA}>`, allowedMentions: { parse: [] } },
   ]);
+});
+
+test("live join welcome does not wait for an existing member's level roles", async () => {
+  const f = fixture();
+  const mem = f.members.get(NINA);
+  const sends = [];
+  f.guild.channels.cache.set(CHAN, { isSendable: () => true, send: async (payload) => sends.push(payload) });
+  f.cfg.pingOnJoin = { enabled: true, channelIds: [CHAN], card: false, ghost: false, message: "Welcome {user}" };
+  f.cfg.levelRewards = { 1: ROLE };
+  f.cfg.xp[NINA] = { total: 100, leftAt: 1 };
+  let release, started;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const roleStarted = new Promise((resolve) => { started = resolve; });
+  mem.roles.add = async () => { started(); await gate; };
+  const join = client.listeners("guildMemberAdd")[0](mem);
+  try {
+    await roleStarted;
+    assert.deepEqual(sends.map((payload) => payload.content), [`Welcome <@${NINA}>`]);
+  } finally {
+    release();
+    await join;
+  }
+  assert.equal(sends.length, 1);
+});
+
+test("live join welcome is still sent when XP storage fails", async (t) => {
+  const f = fixture();
+  const sends = [];
+  f.guild.channels.cache.set(CHAN, { isSendable: () => true, send: async (payload) => sends.push(payload) });
+  f.cfg.pingOnJoin = { enabled: true, channelIds: [CHAN], card: false, ghost: false, message: "Welcome {user}" };
+  f.cfg.xp[NINA] = { total: 100, leftAt: 1 };
+  t.mock.method(fs, "renameSync", () => { throw Object.assign(new Error("Storage unavailable"), { code: "EIO" }); });
+  await assert.rejects(client.listeners("guildMemberAdd")[0](f.members.get(NINA)), /Storage write failed/);
+  assert.deepEqual(sends.map((payload) => payload.content), [`Welcome <@${NINA}>`]);
+});
+
+test("join welcome fetches an uncached channel without blocking a cached one", async () => {
+  const f = fixture();
+  const sends = [];
+  const channel = (id) => ({
+    id, isSendable: () => true, send: async (payload) => sends.push([id, payload.content]),
+  });
+  f.guild.channels.cache.set(CHAN, channel(CHAN));
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const fetched = [];
+  f.guild.channels.fetch = async (id) => {
+    fetched.push(id);
+    if (id !== OTHER) throw Object.assign(new Error("Unknown Channel"), { code: 10003 });
+    await gate;
+    return channel(id);
+  };
+  const welcome = runPingOnJoin(f.members.get(NINA), {
+    channelIds: [OTHER, ROLE, CHAN, OTHER], card: false, ghost: false, message: "Welcome {user}",
+  });
+  try {
+    await new Promise(setImmediate);
+    assert.deepEqual(sends, [[CHAN, `Welcome <@${NINA}>`]]);
+  } finally {
+    release();
+  }
+  const result = await welcome;
+  assert.deepEqual(fetched, [OTHER, ROLE]);
+  assert.deepEqual(result.sent, [CHAN, OTHER]);
+  assert.deepEqual(result.failed, [ROLE]);
+  assert.deepEqual(sends, [[CHAN, `Welcome <@${NINA}>`], [OTHER, `Welcome <@${NINA}>`]]);
+});
+
+test("pingonjoin config resolves uncached IDs and still checks permissions", async () => {
+  const f = fixture();
+  let allow = false;
+  f.guild.channels.fetch = async (id) => ({
+    id, isSendable: () => true, permissionsFor: () => ({ has: () => allow }),
+  });
+  await f.run("pingonjoin", "channel", CHAN);
+  assert.deepEqual(f.cfg.pingOnJoin.channelIds, []);
+  allow = true;
+  await f.run("pingonjoin", "channel", CHAN);
+  assert.deepEqual(f.cfg.pingOnJoin.channelIds, [CHAN]);
+  await f.run("pingonjoin", "on");
+  assert.equal(f.cfg.pingOnJoin.enabled, true);
+});
+
+test("long welcome templates keep the member mention after Discord's text limit is applied", async () => {
+  const f = fixture();
+  const sends = [];
+  f.guild.name = "x".repeat(100);
+  f.guild.channels.cache.set(CHAN, { isSendable: () => true, send: async (payload) => sends.push(payload) });
+  await runPingOnJoin(f.members.get(NINA), {
+    channelIds: [CHAN], card: false, ghost: false, message: "{server}".repeat(21) + " {user}",
+  });
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].content.length, 2000);
+  assert.ok(sends[0].content.startsWith(`<@${NINA}> `));
 });
 
 test("case tools keep unrelated cases, and deleting a case leaves its sequence intact", async (t) => {
