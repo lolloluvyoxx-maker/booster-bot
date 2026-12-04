@@ -189,7 +189,7 @@ const PAGES = {
     ["setlevel", "<@user> <level>", "set a member's level (xp progress resets to 0)"],
   ] },
   5: { cat: "Moderation", rows: [
-    ["ban", "<@user|id> [reason]", "ban a member (or a user id that isn't in the server)"],
+    ["ban", "<@user|id> [reason]", "ban a user and delete their messages from the last 7 days"],
     ["botclear", "", "bulk-delete the last 100 messages sent by bots"],
     ["case", "<id>", "view a moderation case by number"],
     ["cases", "[@user]", "list moderation cases (optionally for one user)"],
@@ -1319,6 +1319,7 @@ def("help", null, async (m, a, p) => {
 });
 
 // ---- moderation
+const BAN_MESSAGE_LOOKBACK_SECONDS = 7 * 24 * 60 * 60;
 def("ban", P.BanMembers, async (m, a, p) => {
   if (!a[0]) return usage(m, p, "ban <@user|id> [reason]");
   const user = await getUser(m, a[0], {strict:true});
@@ -1330,7 +1331,9 @@ def("ban", P.BanMembers, async (m, a, p) => {
   try {mem=await m.guild.members.fetch({user:user.id,force:true});}
   catch(error){if(Number(error.code)!==10007)return err(m,"couldn't verify the target member; no ban was issued");}
   if (mem) { const e = canAct(m, mem); if (e) return err(m, e); if (!mem.bannable) return err(m, "i can't ban that member"); }
-  const done = await m.guild.members.ban(user.id, { reason: `${m.author.username}: ${reason}` }).catch(() => null);
+  const done = await m.guild.members.ban(user.id, {
+    reason: `${m.author.username}: ${reason}`, deleteMessageSeconds: BAN_MESSAGE_LOOKBACK_SECONDS,
+  }).catch(() => null);
   if (!done) return err(m, "failed to ban — check my role hierarchy");
   void dmUser(m, user, "banned", reason).catch(e=>console.error("[moderation DM]",e.code||e.name));
   const id = await record(m, "ban", user, reason);
@@ -3982,7 +3985,7 @@ client.on("interactionCreate", async (i) => {
             if (e.code !== 10007) return await i.followUp({ content: "✖ couldn't check the member's roles.", flags: 64 });
           }
           const already = await i.guild.bans.fetch(uid).catch(() => null);
-          const done = already ? null : await i.guild.members.ban(uid, { reason: `[anti-minor] banned by ${i.user.username}`, deleteMessageSeconds: 604800 }).catch(() => null);
+          const done = already ? null : await i.guild.members.ban(uid, { reason: `[anti-minor] banned by ${i.user.username}`, deleteMessageSeconds: BAN_MESSAGE_LOOKBACK_SECONDS }).catch(() => null);
           if (!already && !done) return await i.followUp({ content: "✖ ban failed — check my permissions and role order.", flags: 64 });
           const g = G(i.guild.id);
           if (done) { g.cases.push({ id: ++g.caseSeq, type: "ban", userId: uid, modId: i.user.id, reason: "[anti-minor] underage", at: Date.now() }); save(); }
