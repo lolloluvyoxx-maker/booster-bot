@@ -4,7 +4,7 @@ process.env.CONFIG_PATH=path.join(adminDir,"config.json");
 process.on("exit",()=>fs.rmSync(adminDir,{recursive:true,force:true}));
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { AuditLogEvent: AL, ChannelType, Collection, PermissionFlagsBits: P } = require("discord.js");
+const { AuditLogEvent: AL, ChannelType, Collection, GuildBanManager, PermissionFlagsBits: P, Routes } = require("discord.js");
 const { client, cmds, G, cumulative, levelOf, runPingOnJoin } = require("../../index");
 const { parseModStats, parseXpRows } = require("../../src/shared/leaderboard-import");
 
@@ -337,6 +337,27 @@ test("long welcome templates keep the member mention after Discord's text limit 
   assert.equal(sends.length, 1);
   assert.equal(sends[0].content.length, 2000);
   assert.ok(sends[0].content.startsWith(`<@${NINA}> `));
+});
+
+test("ban requests deletion of the target's messages in the same Discord request", async (t) => {
+  const f = fixture();
+  const target = f.members.get(NINA);
+  f.msg.member.roles.highest.position = 2;
+  target.bannable = true;
+  f.guild.members.fetch = async ({ user }) => f.members.get(user);
+  t.mock.method(client.users, "fetch", async (id) => f.members.get(id)?.user);
+  const put = t.mock.method(client.rest, "put", async () => {});
+  const bans = new GuildBanManager({ ...f.guild, client });
+  f.guild.members.ban = bans.create.bind(bans);
+
+  await f.run("ban", NINA, "spam");
+
+  assert.equal(put.mock.callCount(), 1);
+  assert.deepEqual(put.mock.calls[0].arguments, [
+    Routes.guildBan(f.guild.id, NINA),
+    { body: { delete_message_seconds: 604800 }, reason: "Alex: spam" },
+  ]);
+  assert.equal(f.cfg.cases[0]?.userId, NINA);
 });
 
 test("case tools keep unrelated cases, and deleting a case leaves its sequence intact", async (t) => {
