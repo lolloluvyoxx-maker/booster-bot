@@ -1,0 +1,63 @@
+const assert = require('node:assert/strict');
+const { createRequire } = require('node:module');
+const req = createRequire(process.cwd() + '/package.json');
+const { Client, Collection } = req('discord.js');
+const { Client: PgClient } = req('pg');
+const gid = '100000000000000011', uid = '100000000000000019';
+const input = { schemaVersion: 2, data: { guilds: { [gid]: { xp: { [uid]: {total: 999,last: 3} } } }, afk: {} } };
+async function waitFor(check) {
+  const deadline = Date.now() + 8000;
+  while (!check()) {
+    if (Date.now() >= deadline) throw new Error('timed out waiting for command output');
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+}
+global.fetch = async () => new Response(require('node:zlib').gzipSync(Buffer.from(JSON.stringify(input))));
+Client.prototype.destroy = async function() {};
+Client.prototype.login = async function() {
+  const client = this, backupMessages = [], rankMessages = [], leaderboardRequests = [];
+  const failure = setTimeout(() => { console.error('restore test timed out'); process.exit(1); }, 15000);
+  client.user = { id: '100000000000000099' };
+  const author = { id: uid, bot: false, username: 'Tester', displayAvatarURL: () => null,
+    send: async payload => backupMessages.push(payload) };
+  const members = new Collection();
+  const member = { id: uid, user: author, displayName: 'Tester', roles: { cache: new Collection() }, permissions: { has: () => true } };
+  members.set(uid, member);
+  const guild = { id: gid, name: 'Test guild', memberCount: 1, available: true, client,
+    members: { cache: members, fetch: async () => members }, roles: { cache: new Collection() },
+    channels: { cache: new Collection() } };
+  member.guild = guild;
+  client.guilds.cache.set(gid, guild);
+  client.rest.get = async (_, options) => options.query.get('after') === '0' ? [{ user: {id: uid}, roles: [] }] : [];
+  client.users.fetch = async id => { leaderboardRequests.push(id); return {id,username:'Tester',displayAvatarURL:()=>null}; };
+  const message = {content:',db read',guild:null,author,attachments:new Collection([['f',{name:'backup.json.gz',url:'https://cdn.discordapp.com/attachments/1/2/f'}]]),
+    reply: async payload => {
+      try {
+        assert.match(payload.content,/Database replaced/);
+        const pg = new PgClient({ connectionString: process.env.DATABASE_URL }); await pg.connect();
+        assert.equal((await pg.query('SELECT total FROM member_xp WHERE guild_id=$1 AND user_id=$2', [gid,uid])).rows[0].total, '999');
+        await pg.end();
+        setTimeout(async()=>{
+          try {
+            const common = {guild,client,member,author,mentions:{users:new Collection()},attachments:new Collection(),
+              channel:{id:'123',messages:{},sendTyping:async()=>{}},content:',rank',
+              reply: async payload => { if(payload.files) throw Object.assign(new Error('no attachments'),{code:50013}); rankMessages.push(payload); } };
+            client.emit('messageCreate',common);
+            await waitFor(() => rankMessages.some(payload => payload.content));
+            assert.match(rankMessages.at(-1)?.content ?? '',/Level \*\*4\*\* · 229\/380 XP/);
+            const deadline = Date.now() + 8000;
+            while (!leaderboardRequests.length && Date.now() < deadline) {
+              const lb = {...common,content:',lb', reply:async payload=>{rankMessages.push(payload);}};
+              client.emit('messageCreate',lb);
+              await new Promise(resolve=>setTimeout(resolve,250));
+            }
+            assert.deepEqual(leaderboardRequests, [uid]);
+            await waitFor(() => rankMessages.some(payload => payload.files?.[0]?.name === 'leaderboard.png'));
+            console.log('RESTORED_RANK_AND_LEADERBOARD_OK'); clearTimeout(failure); process.kill(process.pid,'SIGTERM');
+          } catch(error){console.error(error);process.exit(1);}
+        },500);
+      } catch(error){console.error(error);process.exit(1);}
+    }};
+  client.emit('messageCreate',message);
+  return 'mock';
+};

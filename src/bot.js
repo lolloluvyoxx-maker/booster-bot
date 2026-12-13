@@ -2774,6 +2774,37 @@ async function inspectionAttachments(state) {
   ));
 }
 
+// Database data is keyed by Discord server ID. Report positive XP separately:
+// zero and invalid totals do not appear on the leaderboard.
+function databaseXpSummary(state) {
+  return Object.entries(state.guilds).map(([id, guild]) => {
+    const rows = recordObject(guild.xp) ? Object.values(guild.xp) : [];
+    let positive = 0, invalid = 0;
+    for (const row of rows) {
+      const total = xpTotal(row?.total);
+      if (total === null) invalid++;
+      else if (total > 0) positive++;
+    }
+    return { id, records: rows.length, positive, invalid };
+  });
+}
+
+function restoredXpMatches(expected, actual) {
+  const expectedIds = Object.keys(expected.guilds).sort(), actualIds = Object.keys(actual.guilds).sort();
+  if (!require("node:util").isDeepStrictEqual(expectedIds, actualIds)) return false;
+  for (const id of expectedIds) {
+    const left = expected.guilds[id].xp ?? {}, right = actual.guilds[id].xp ?? {};
+    if (!recordObject(left) || !recordObject(right)) return false;
+    const leftIds = Object.keys(left).sort(), rightIds = Object.keys(right).sort();
+    if (!require("node:util").isDeepStrictEqual(leftIds, rightIds)) return false;
+    for (const userId of leftIds) {
+      const a = xpTotal(left[userId]?.total), b = xpTotal(right[userId]?.total);
+      if (a !== b || (a === null && !require("node:util").isDeepStrictEqual(left[userId]?.total, right[userId]?.total))) return false;
+    }
+  }
+  return true;
+}
+
 async function currentDatabaseBackup() {
   if (!postgres) return { state: structuredClone(db), extras: {} };
   return queueDb(async () => {
@@ -2876,7 +2907,9 @@ async function restoreDatabase(message, state, extras, allow) {
     dirty = false;
     resetConfirmations.clear();
     clearRankCache();
-    return true;
+    if (!restoredXpMatches(state, db))
+      throw new DatabaseRestoreError("The backup was applied, but XP verification failed. Keep the safety backup and check the database before retrying.");
+    return databaseXpSummary(db);
   } finally {
     if (!committed || available) {
       draining = false;
@@ -2912,8 +2945,9 @@ def("db", null, async (m, args, prefix) => {
   }
   if (action === "read") {
     try {
-      await restoreDatabase(m, state, extras, allow);
-      return say(m, "Database replaced. The previous database backup was sent above.");
+      const summary = await restoreDatabase(m, state, extras, allow);
+      const count = summary.reduce((sum, guild) => sum + guild.records, 0);
+      return say(m, `Database replaced. The previous database backup was sent above. Restored ${count} XP records across ${summary.length} servers. Use \`${prefix}db inspect\` to see server IDs and XP counts.`);
     } catch (e) {
       console.error("[db restore]", e.code || e.name);
       if (e instanceof DatabaseRestoreError) return say(m, e.message);
@@ -2930,16 +2964,21 @@ def("db", null, async (m, args, prefix) => {
       // The files and counts must describe the same point in time even if XP
       // arrives while compression or DM delivery is in progress.
       state = structuredClone(state);
-      const guilds = Object.values(state.guilds);
+      const guilds = Object.values(state.guilds), xp = databaseXpSummary(state);
       const count = (key) => guilds.reduce((sum, g) => sum + Object.keys(g?.[key] ?? {}).length, 0);
+      const serverLines = xp.filter(guild => guild.records).sort((a, b) => b.positive - a.positive || a.id.localeCompare(b.id));
+      const serverSummary = serverLines.slice(0, 10).map(guild =>
+        `${/^\d{1,20}$/.test(guild.id) ? guild.id : "Invalid server ID"}: ${guild.positive} with XP / ${guild.records} records${guild.invalid ? ` (${guild.invalid} invalid)` : ""}`);
+      if (serverLines.length > 10) serverSummary.push(`…and ${serverLines.length - 10} other servers with XP records.`);
       const report = await inspectionAttachments(state);
       // Include the complete data, including fields unknown to the XP report.
       const json = await databaseAttachments(state, extras);
       preparing = false;
       await m.author.send({ content: [
         attached ? "Database backup summary" : `Current bot database · ${postgres ? "PostgreSQL" : "JSON file"}`,
-        `Servers: ${guilds.length}`, `XP records: ${count("xp")}`, `Moderation cases: ${count("cases")}`,
+        `Servers: ${guilds.length}`, `XP records: ${xp.reduce((sum, guild) => sum + guild.records, 0)}`, `Moderation cases: ${count("cases")}`,
         `AFK records: ${Object.keys(state.afk).length}`,
+        ...(serverSummary.length ? ["XP by server (server ID: positive / records):", ...serverSummary] : ["No server has XP records."]),
         "Next: XP report and complete data. Levels are calculated using this bot's formula. No database changes made.",
       ].join("\n"), allowedMentions: allow });
       for (const file of [...report, ...json]) {
@@ -4288,4 +4327,4 @@ if (IS_ENTRYPOINT) {
   start().catch((e) => { console.error("[startup]", e.code || e.name); process.exit(1); });
 }
 
-module.exports = { client, cmds, G, reconcileRewards, runAutoBoosters, deliverLevelAnnouncements, PAGES, helpMessage, minorCheck, cumulative, levelOf, makeOcr, ocrUrl, runPingOnJoin };
+module.exports = { client, cmds, G, reconcileRewards, runAutoBoosters, deliverLevelAnnouncements, PAGES, helpMessage, minorCheck, cumulative, levelOf, makeOcr, ocrUrl, runPingOnJoin, restoredXpMatches };

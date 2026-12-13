@@ -46,6 +46,8 @@ test("bot owner gets a complete export and inspection by DM without altering XP,
   assert.equal(f.replies[0].files, undefined);
   await f.run("inspect");
   assert.match(f.dms[1].content, /AFK records: 2/);
+  assert.match(f.dms[1].content, new RegExp(`${guildId}: 1 with XP / 1 records`));
+  assert.match(f.dms[1].content, new RegExp(`${other}: 1 with XP / 1 records`));
   const csv = f.dms[2].files[0].attachment.toString();
   assert.match(csv, new RegExp(`"${guildId}","${owner}","200"`));
   assert.match(csv, new RegExp(`"${other}","private","1000"`));
@@ -153,6 +155,7 @@ test("XP report preserves invalid records and neutralizes spreadsheet formulas",
   await dispatch({ ...f.message, guild: null, content: ",db inspect" });
   const csv = f.dms[1].files[0].attachment.toString();
   assert.match(csv, /"'=formula","not a number","","","","20"/);
+  assert.match(f.dms[0].content, new RegExp(`${guildId}: 0 with XP / 1 records \\(1 invalid\\)`));
   assert.deepEqual(JSON.parse(f.dms[2].files[0].attachment.toString()).data, backup.data);
 });
 
@@ -264,6 +267,7 @@ test('db read sends the previous database first and atomically replaces local da
   assert.deepEqual(JSON.parse(fs.readFileSync(process.env.CONFIG_PATH, 'utf8')), replacement);
   assert.equal(G(guildId).xp[owner].total, 999);
   assert.match(f.replies.at(-1).content, /Database replaced/);
+  assert.match(f.replies.at(-1).content, /Restored 1 XP records across 1 servers/);
 });
 
 test('db read does not overwrite if the pre-restore backup cannot be delivered', async t => {
@@ -311,4 +315,28 @@ test('db read rejects missing, invalid, non-owner and server-channel inputs with
   assert.match(f.replies.at(-1).content, /not valid JSON/);
   assert.equal(f.dms.length, 0);
   assert.equal(fs.readFileSync(process.env.CONFIG_PATH, 'utf8'), before);
+});
+
+test('inspection reports XP under its original server ID without remapping it', async t => {
+  const f = fixture();
+  const before = fs.readFileSync(process.env.CONFIG_PATH, 'utf8');
+  const backup = { schemaVersion: 2, data: { guilds: { [other]: { xp: {
+    [owner]: { total: 500, last: 1 }, '100000000000000021': { total: 0, last: 0 }
+  } } }, afk: {} } };
+  t.mock.method(global, 'fetch', async () => new Response(JSON.stringify(backup)));
+  f.message.attachments.set('file', { name: 'backup.json', url: 'https://cdn.discordapp.com/attachments/1/2/backup.json' });
+  await dispatch({ ...f.message, guild: null, content: ',db inspect' });
+  assert.match(f.dms[0].content, new RegExp(`${other}: 1 with XP / 2 records`));
+  assert.doesNotMatch(f.dms[0].content, new RegExp(`${guildId}:`));
+  assert.equal(fs.readFileSync(process.env.CONFIG_PATH, 'utf8'), before);
+});
+
+test('restore verification catches missing, changed and invalid XP without rejecting numeric strings', () => {
+  const { restoredXpMatches } = require('../../index');
+  const original = { guilds: { [guildId]: { xp: { [owner]: { total: '500' } } } } };
+  assert.equal(restoredXpMatches(original, { guilds: { [guildId]: { xp: { [owner]: { total: 500 } } } } }), true);
+  assert.equal(restoredXpMatches(original, { guilds: { [guildId]: { xp: {} } } }), false);
+  assert.equal(restoredXpMatches(original, { guilds: { [other]: { xp: { [owner]: { total: 500 } } } } }), false);
+  assert.equal(restoredXpMatches(original, { guilds: { [guildId]: { xp: { [owner]: { total: 0 } } } } }), false);
+  assert.equal(restoredXpMatches(original, { guilds: { [guildId]: { xp: { [owner]: { total: 'invalid' } } } } }), false);
 });

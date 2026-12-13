@@ -359,3 +359,44 @@ test('restore logical backup retains available state, XP history and queued anno
   assert.equal((await store.award('1', '2', 1, 0)).total, 89);
   assert.equal((await store.history('1', '2'))[0].id, '6');
 });
+
+test('restored XP is visible to rank and leaderboard in the same server', {
+  skip: !process.env.TEST_DATABASE_URL, timeout: 30000,
+}, async t => {
+  const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+  const { spawn } = require('node:child_process');
+  const admin = new Client({ connectionString: process.env.TEST_DATABASE_URL });
+  await admin.connect();
+  const schema = 'bot_restore_rank_' + process.pid;
+  await admin.query('CREATE SCHEMA ' + schema);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-restore-rank-'));
+  const seed = path.join(dir, 'seed.json');
+  fs.writeFileSync(seed, JSON.stringify({ guilds: { '100000000000000011': {
+    xp: { '100000000000000019': { total: 200, last: 7 } }
+  } }, afk: {} }));
+  t.after(async () => {
+    await admin.query('DROP SCHEMA ' + schema + ' CASCADE');
+    await admin.end();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const url = new URL(process.env.TEST_DATABASE_URL);
+  url.searchParams.set('options', '-c search_path=' + schema);
+  const root = path.resolve(__dirname, '../..');
+  const proc = spawn(process.execPath, ['--require', path.join(root, 'test/fixtures/restore-rank-preload.fixture'), 'index.js'], {
+    cwd: root, env: { ...process.env, DATABASE_URL: url.href, CONFIG_PATH: seed,
+      BOT_OWNER_ID: '100000000000000019', PORT: '0' }, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  proc.stdout.on('data', chunk => { output += chunk; });
+  proc.stderr.on('data', chunk => { output += chunk; });
+  const timer = setTimeout(() => proc.kill('SIGKILL'), 20000);
+  try {
+    const result = await new Promise((resolve, reject) => {
+      proc.once('error', reject);
+      proc.once('close', (code, signal) => resolve({ code, signal }));
+    });
+    assert.equal(result.signal, null, output);
+    assert.equal(result.code, 0, output);
+    assert.match(output, /RESTORED_RANK_AND_LEADERBOARD_OK/);
+  } finally { clearTimeout(timer); if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL'); }
+});
