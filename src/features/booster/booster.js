@@ -593,6 +593,7 @@ module.exports = function registerBooster({
     autoBoostersRunning = true;
     try {
       for (const [gid, state] of Object.entries(getDb().guilds)) {
+        if (isDraining()) break;
         const cfg = state.booster;
         if (
           !cfg?.enabled ||

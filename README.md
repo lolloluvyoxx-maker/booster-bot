@@ -65,7 +65,13 @@ On Railway, add a PostgreSQL service and set `DATABASE_URL` on the **bot service
 
 <!-- coderabbit-ai-generated-section:v1:d5071e77e27c614ee5c8d6c857dea4211b45f04d2ff454256e9bc11483198002 -->
 
-Owner commands use the Discord application owner or team owner. Set `BOT_OWNER_ID` to explicitly override that with one Discord user ID or a comma-separated list. There is no built-in fallback account. On Railway, set this variable on the bot service and redeploy. Use `,help owner` in a server or DM to verify that the running bot recognizes your account and to see the private command list. Database commands remain unlisted in public help. `,db export` sends bot data across all guilds, including AFK entries and extra persisted fields. PostgreSQL exports also include a snapshot of the bot-managed tables. It compresses large exports and sends numbered parts if needed. `,db read` sends a private summary, an XP spreadsheet with member IDs, totals and calculated levels, and a JSON copy. It reads the live database or a backup attached in DM without changing any data; the calculated levels use this bot's XP formula. For a multipart backup sent by the bot, reply to any of its consecutive messages in DM with `,db read`; the bot collects up to 49 parts. It accepts up to 128 MiB after decompression. Import the ID columns as text to prevent spreadsheet applications from rounding Discord IDs.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:4c9f5a7115105fb4e36b2a696c5536b11fe1aa1c9f9825f94ca8a080f2fd3c38 -->
+
+Owner commands use the Discord application owner or team owner. Set `BOT_OWNER_ID` to explicitly override that with one Discord user ID or a comma-separated list. There is no built-in fallback account. On Railway, set this variable on the bot service and redeploy. Use `,help owner` in a server or DM to verify access. Database commands remain unlisted in public help. `,db export` sends bot data across all guilds, including AFK entries and extra persisted fields; PostgreSQL exports include a snapshot of the bot-managed tables. To replace the bot database, send `,db read` in a DM with a complete backup attached. The bot first sends a backup of the current state; if delivery fails, it does not restore. Restoring replaces the bot's existing data, including XP history and pending announcements. Tables unrelated to the bot are not included; if the target database contains other tables, the bot stops without restoring. A complete PostgreSQL backup is required for those tables. Older backups can restore only the fields they contain. `,db inspect` produces a private summary, XP spreadsheet and JSON copy without changing data. For multipart bot exports, reply to a consecutive part in DM with `,db read` or `,db inspect`; up to 49 parts and 128 MiB decompressed are supported. Import spreadsheet ID columns as text to avoid rounding Discord IDs.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 
