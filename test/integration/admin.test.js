@@ -616,6 +616,23 @@ test("rank renders a member card and falls back to accurate text without attachm
   assert.match(f.replies.at(-1).content, /255\/380 XP · Rank unavailable/);
 });
 
+test("xp command displays the same level and XP as rank for yourself and a mentioned member", async () => {
+  const f = fixture();
+  f.cfg.xp[ALEX] = { total: cumulative(4) + 255, last: 0 };
+  f.cfg.xp[NINA] = { total: cumulative(19) + 1625, last: 0 };
+  f.msg.reply = async p => {
+    if (p.files) throw Object.assign(new Error("missing attach files"), { code: 50013 });
+    f.replies.push(p);
+  };
+  const dispatch = client.listeners("messageCreate")[0];
+  f.msg.content = ",xp";
+  await dispatch(f.msg);
+  assert.match(f.replies.at(-1).content, /Level \*\*4\*\* · 255\/380 XP/);
+  f.msg.content = ",xp <@" + NINA + ">";
+  await dispatch(f.msg);
+  assert.match(f.replies.at(-1).content, /Level \*\*19\*\* · 1625\/2855 XP/);
+});
+
 test("manual XP reconciles a failed reward on the next XP gain without needing a level up", async () => {
   const f = fixture();
   const target = f.members.get(NINA);

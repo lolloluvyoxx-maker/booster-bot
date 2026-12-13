@@ -1,4 +1,4 @@
-const { Client, Pool } = require("pg");
+const { Client, Pool, types } = require("pg");
 
 const safe = (v, label) => {
   const n = typeof v === "string" && /^\d+$/.test(v) ? Number(v) : v;
@@ -319,6 +319,32 @@ async function openPostgres(connectionString, seed, { onLost } = {}) {
               )
             ).rows[0],
         ),
+      // Capture bot-owned SQL rows in one consistent database snapshot. This
+      // complements the logical JSON export with fields not hydrated into memory.
+      exportSnapshot: () => run(() => tx(async () => {
+        await c.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+        const tables = {};
+        // Preserve JSON and timestamp columns as text: parsing JSON numbers or
+        // timestamps into JS values can lose integer or microsecond precision.
+        const snapshotTypes = { getTypeParser: (oid, format) =>
+          format === "text" && [114, 3802, 1114, 1184].includes(oid) ? value => value : types.getTypeParser(oid, format) };
+        for (const [table, order] of [
+          ["xx_bot_state", "id"], ["xx_pre_rows_backup", "id"],
+          ["member_xp", "guild_id,user_id"], ["xp_ledger", "id"],
+          ["booster_state", "guild_id"], ["booster_member", "guild_id,user_id"],
+          ["booster_kick_audit", "guild_id,ordinal"], ["level_announcement_outbox", "ordinal"],
+        ]) tables[table] = (await c.query({ text: `SELECT * FROM ${table} ORDER BY ${order}`, types: snapshotTypes })).rows;
+        const sequences = {};
+        for (const [table, column] of [["xp_ledger", "id"], ["level_announcement_outbox", "ordinal"]]) {
+          const { rows: [sequence] } = await c.query(
+            `SELECT quote_ident(n.nspname) || '.' || quote_ident(s.relname) AS name
+             FROM pg_class s JOIN pg_namespace n ON n.oid=s.relnamespace
+             WHERE s.oid=pg_get_serial_sequence($1,$2)::regclass`, [table, column]);
+          if (!sequence?.name) throw new Error("Missing database sequence");
+          sequences[table] = (await c.query(`SELECT last_value::text AS last_value, is_called FROM ${sequence.name}`)).rows[0];
+        }
+        return { tables, sequences };
+      })),
       exportLedger: () =>
         run(
           async () =>

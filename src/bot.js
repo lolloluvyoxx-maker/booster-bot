@@ -2284,7 +2284,7 @@ def("levelreward", P.ManageGuild, async (m, a, p) => {
   if (!rewards.length) return say(m, `no level rewards set — add one with \`${p}levelreward add <level> <@role>\``);
   return say(m, rewards.map(([l, r]) => `level **${l}** → ${roleLabel(m, r)}`).join("\n"));
 });
-def(["rank","level"], null, async (m, a) => {
+def(["rank", "level", "xp"], null, async (m, a) => {
   const mem = a[0] ? await getMember(m, a.join(" ")) : m.member;
   const user = a[0] ? mem?.user : m.author;
   if (!user || user.bot) return err(m, "choose a human member of this server");
@@ -2636,40 +2636,92 @@ def("antiminor", P.Administrator, async (m, a, p) => {
 // ---- Unlisted database tools. Only the bot owner can access all servers.
 const DB_EXPORT_BYTES = 8 * 1024 * 1024;
 const DB_READ_BYTES = 128 * 1024 * 1024;
+const DB_READ_PARTS = 49;
 const zipDb = promisify(gzip), unzipDb = promisify(gunzip);
 const backupPart = /^xx-db\.json\.gz\.part-(\d{3})-of-(\d{3})$/;
 
+class DatabaseReadError extends Error {}
+
+// Exports are delivered as consecutive DM messages. A reply to any part can
+// identify the other parts without copying a large backup into a new message.
+async function referencedBackupFiles(message, source) {
+  const files = [...(source.attachments?.values() ?? [])];
+  const part = files.length === 1 && backupPart.exec(files[0].name || "");
+  if (!part) return files;
+  const number = Number(part[1]), total = Number(part[2]);
+  if (!Number.isInteger(number) || number < 1 || number > total || total > DB_READ_PARTS)
+    throw new DatabaseReadError(`Backup has an invalid part number or exceeds ${DB_READ_PARTS} parts.`);
+  if (!message.client?.user?.id || source.author?.id !== message.client.user.id || !source.id)
+    return files;
+  const nearby = await message.channel.messages.fetch({ around: source.id, limit: total * 2 + 1 });
+  const messages = [...nearby.values()].sort((a, b) => BigInt(a.id) < BigInt(b.id) ? -1 : 1);
+  const index = messages.findIndex(item => item.id === source.id);
+  const ordered = messages.slice(index - number + 1, index - number + 1 + total);
+  if (index < 0 || index - number + 1 < 0 || ordered.length !== total || ordered.some((item, i) => {
+    const attachments = [...(item.attachments?.values() ?? [])];
+    const match = attachments.length === 1 && backupPart.exec(attachments[0].name || "");
+    return item.author?.id !== message.client.user.id || !match ||
+      Number(match[1]) !== i + 1 || Number(match[2]) !== total ||
+      item.content !== `Database backup part ${i + 1}/${total}. Keep all parts together.`;
+  })) throw new DatabaseReadError("Backup messages are missing or interrupted. Upload the complete set in DM.");
+  return ordered.map(item => [...item.attachments.values()][0]);
+}
+
 async function readDatabaseBackup(files) {
-  if (!files.length || files.length > 10 || files.some((f) => f.size > DB_EXPORT_BYTES)) throw new Error("Invalid file count or size");
+  if (!files.length) throw new DatabaseReadError("Attach a JSON or gzip backup, or reply to its message.");
+  if (files.length > DB_READ_PARTS || files.some((f) => f.size > DB_EXPORT_BYTES))
+    throw new DatabaseReadError(`Use up to ${DB_READ_PARTS} parts of at most 8 MiB each.`);
   let compressed = false, ordered = files;
   if (files.length === 1 && /\.json(?:\.gz)?$/i.test(files[0].name || "")) {
     compressed = /\.gz$/i.test(files[0].name);
   } else {
     const parts = files.map((file) => ({ file, match: backupPart.exec(file.name || "") }));
-    if (parts.some(({ match }) => !match || Number(match[2]) !== files.length)) throw new Error("Missing backup parts");
+    if (parts.some(({ match }) => !match || Number(match[2]) !== files.length))
+      throw new DatabaseReadError("Backup parts are missing or the file format is not recognized.");
     parts.sort((a, b) => Number(a.match[1]) - Number(b.match[1]));
-    if (parts.some(({ match }, i) => Number(match[1]) !== i + 1)) throw new Error("Invalid backup sequence");
+    if (parts.some(({ match }, i) => Number(match[1]) !== i + 1))
+      throw new DatabaseReadError("Backup parts are duplicated or out of sequence.");
     ordered = parts.map(({ file }) => file);
     compressed = true;
   }
   const chunks = [];
-  for (const file of ordered) chunks.push(await discordAttachment(file.url, DB_EXPORT_BYTES));
+  try {
+    let downloaded = 0;
+    for (const file of ordered) {
+      const chunk = await discordAttachment(file.url, DB_EXPORT_BYTES);
+      downloaded += chunk.length;
+      if (downloaded > DB_READ_BYTES + 1024 * 1024)
+        throw new DatabaseReadError("The compressed backup exceeds the supported size.");
+      chunks.push(chunk);
+    }
+  } catch (e) {
+    if (e instanceof DatabaseReadError) throw e;
+    throw new DatabaseReadError("Couldn't download the attachment. Upload it again in DM and retry.");
+  }
   let bytes = Buffer.concat(chunks);
-  if (compressed) bytes = await unzipDb(bytes, { maxOutputLength: DB_READ_BYTES });
-  const content = JSON.parse(bytes.toString("utf8").replace(/^\uFEFF/, ""));
+  if (compressed) {
+    try { bytes = await unzipDb(bytes, { maxOutputLength: DB_READ_BYTES }); }
+    catch { throw new DatabaseReadError("The gzip file is damaged or exceeds 128 MiB when decompressed."); }
+  }
+  let content;
+  try { content = JSON.parse(bytes.toString("utf8").replace(/^\uFEFF/, "")); }
+  catch { throw new DatabaseReadError("The backup is not valid JSON."); }
   if (content?.schemaVersion === 1 && /^\d{15,20}$/.test(content.guildId) && recordObject(content.data?.guild) &&
       recordObject(content.data?.afk)) {
-    return normalizeDb({ guilds: { [content.guildId]: content.data.guild }, afk: content.data.afk });
+    return { state: normalizeDb({ guilds: { [content.guildId]: content.data.guild }, afk: content.data.afk }), extras: { sourceBackup: content } };
   }
   const state = content?.schemaVersion === 2 ? content.data : content;
   if (!recordObject(state?.guilds) || !recordObject(state?.afk) || !Object.values(state.guilds).every(recordObject)) {
-    throw new Error("Invalid backup data");
+    throw new DatabaseReadError("This is not a recognized bot backup.");
   }
-  return state;
+  const extras = content?.schemaVersion === 2
+    ? Object.fromEntries(Object.entries(content).filter(([key]) => key !== "schemaVersion" && key !== "data"))
+    : {};
+  return { state, extras };
 }
 
-async function databaseAttachments(state) {
-  const bytes = Buffer.from(JSON.stringify({ schemaVersion: 2, exportedAt: new Date().toISOString(), data: state }));
+async function databaseAttachments(state, extras = {}) {
+  const bytes = Buffer.from(JSON.stringify({ ...extras, schemaVersion: 2, exportedAt: extras.exportedAt ?? new Date().toISOString(), data: state }));
   if (bytes.length <= DB_EXPORT_BYTES) return [new AttachmentBuilder(bytes, { name: "xx-db.json" })];
   const compressed = await zipDb(bytes);
   const parts = Math.ceil(compressed.length / DB_EXPORT_BYTES);
@@ -2724,26 +2776,36 @@ def("db", null, async (m, args, prefix) => {
     return say(m, `Use \`${prefix}db export\` or \`${prefix}db read\`. Use DMs to inspect an attached backup privately.`);
   }
   const allow = { parse: [], repliedUser: false };
-  let state = db;
+  let state = db, extras = {};
   const attached = action === "read" && Boolean(m.attachments?.size || m.reference?.messageId);
   if (attached) {
     if (m.guild) return say(m, "Inspect backups in a DM with the bot. Backups can contain private data from multiple servers.");
     try {
       const source = m.attachments?.size ? m : await m.fetchReference();
-      state = await readDatabaseBackup([...source.attachments.values()]);
-    } catch { return say(m, "Couldn't read that backup. Attach the complete JSON or gzip export in DM (up to 10 parts and 128 MiB uncompressed)."); }
+      const files = m.attachments?.size ? [...source.attachments.values()] : await referencedBackupFiles(m, source);
+      ({ state, extras } = await readDatabaseBackup(files));
+    } catch (e) {
+      const detail = e instanceof DatabaseReadError ? e.message : "Couldn't access the referenced message. Attach the backup directly in DM.";
+      return say(m, `Couldn't read that backup. ${detail}`);
+    }
   }
+  let preparing = true;
   try {
-    if(postgres && !attached)state=await queueDb(async()=>{
-      const snapshot={...structuredClone(db),xpLedger:[...(db.xpLedger||[]),...await postgres.exportLedger()]};
-      for (const {guild_id,payload} of await postgres.exportLevelAnnouncements()) {
-        const g=snapshot.guilds[guild_id]??={};
-        (g.pendingLevelAnnouncements??=[]).push(payload);
+    if (postgres && !attached) ({ state, extras } = await queueDb(async () => {
+      // The in-memory logical state may contain pending writes. Retain it and
+      // the committed PostgreSQL rows as separate representations.
+      const logical = structuredClone(db);
+      const storage = await postgres.exportSnapshot();
+      logical.xpLedger = [...(logical.xpLedger || []), ...storage.tables.xp_ledger];
+      for (const { guild_id, payload } of storage.tables.level_announcement_outbox) {
+        const g = (logical.guilds[guild_id] ??= {});
+        (g.pendingLevelAnnouncements ??= []).push(typeof payload === "string" ? JSON.parse(payload) : payload);
       }
-      return snapshot;
-    });
+      return { state: logical, extras: { postgresSnapshot: { version: 1, jsonColumns: "text", ...storage } } };
+    }));
     if (action === "export") {
-      const files = await databaseAttachments(state);
+      const files = await databaseAttachments(state, extras);
+      preparing = false;
       for (let i = 0; i < files.length; i++) {
         await m.author.send({ content: files.length === 1 ? "Complete bot database backup." :
           `Database backup part ${i + 1}/${files.length}. Keep all parts together.`, files: [files[i]], allowedMentions: allow });
@@ -2756,7 +2818,8 @@ def("db", null, async (m, args, prefix) => {
       const count = (key) => guilds.reduce((sum, g) => sum + Object.keys(g?.[key] ?? {}).length, 0);
       const report = await inspectionAttachments(state);
       // Include the complete data, including fields unknown to the XP report.
-      const json = await databaseAttachments(state);
+      const json = await databaseAttachments(state, extras);
+      preparing = false;
       await m.author.send({ content: [
         attached ? "Database backup summary" : `Current bot database · ${postgres ? "PostgreSQL" : "JSON file"}`,
         `Servers: ${guilds.length}`, `XP records: ${count("xp")}`, `Moderation cases: ${count("cases")}`,
@@ -2769,6 +2832,7 @@ def("db", null, async (m, args, prefix) => {
     }
   } catch (e) {
     console.error("[db delivery]", e.code || e.name);
+    if (preparing) return say(m, "Couldn't prepare the database report. Check the bot's Railway logs and retry. No database changes were made.");
     return say(m, "Couldn't complete DM delivery. Enable DMs and retry. Any partial export is incomplete.");
   }
   if (m.guild) return say(m, "Sent by DM.");

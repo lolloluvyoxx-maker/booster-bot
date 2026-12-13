@@ -237,3 +237,39 @@ test("configured announcements commit with XP, survive restart, and acknowledge 
     await pendingAward;
   }
 });
+
+test('full PostgreSQL snapshot preserves bot tables, ledger, retry metadata and sequence state', {
+  skip: !process.env.TEST_DATABASE_URL,
+}, async t => {
+  const admin = new Client({ connectionString: process.env.TEST_DATABASE_URL }); await admin.connect();
+  const schema = 'bot_backup_' + process.pid; await admin.query('CREATE SCHEMA ' + schema);
+  const url = new URL(process.env.TEST_DATABASE_URL); url.searchParams.set('options', '-c search_path=' + schema);
+  let store;
+  t.after(async () => { await store?.close(); await admin.query('DROP SCHEMA ' + schema + ' CASCADE'); await admin.end(); });
+  const event = { id: 'pending-1', channelId: '42', userId: '2', content: 'level up' };
+  store = await openPostgres(url.href, () => ({ guilds: { 1: { xp: { 2: { total: 100, last: 0, custom: 'kept' } }, booster: { dm: true }, boosterState: { pending: { 2: 123 }, notifications: { 2: 'active' }, audit: [{ id: '2' }] }, pendingLevelAnnouncements: [event] } }, afk: {}, extra: { keep: true } }));
+  await store.deferLevelAnnouncement('1', event.id, 987654321);
+  await admin.query(`INSERT INTO ${schema}.booster_state VALUES ('8', '{"precise":9007199254740993}')`);
+  await admin.query(`INSERT INTO ${schema}.xp_ledger(guild_id,user_id,at,source,reason,delta,total)
+    VALUES ('1','2','2026-01-02 03:04:05.123456+00','test','precision',1,101)`);
+  await admin.query('CREATE TABLE ' + schema + '.unrelated (value text)');
+  await admin.query("INSERT INTO " + schema + ".unrelated VALUES ('leave me alone')");
+  const before = await admin.query('SELECT revision FROM ' + schema + '.xx_bot_state WHERE id=1');
+  const snapshot = await store.exportSnapshot();
+  assert.deepEqual(Object.keys(snapshot.tables).sort(), ['booster_kick_audit','booster_member','booster_state','level_announcement_outbox','member_xp','xp_ledger','xx_bot_state','xx_pre_rows_backup'].sort());
+  assert.equal(snapshot.tables.xx_bot_state.length, 1);
+  assert.equal(snapshot.tables.xx_pre_rows_backup.length, 1);
+  assert.equal(snapshot.tables.member_xp[0].total, '100');
+  assert.equal(JSON.parse(snapshot.tables.booster_state.find(row => row.guild_id === '1').data).booster.dm, true);
+  assert.equal(JSON.parse(snapshot.tables.booster_member[0].data).since, 123);
+  assert.equal(JSON.parse(snapshot.tables.booster_kick_audit[0].data).id, '2');
+  assert.ok(snapshot.tables.xp_ledger.length);
+  assert.match(snapshot.tables.xp_ledger.at(-1).at, /\.123456/);
+  assert.match(snapshot.tables.booster_state.find(row => row.guild_id === '8').data, /9007199254740993/);
+  assert.equal(snapshot.tables.level_announcement_outbox[0].retry_at, '987654321');
+  assert.deepEqual(JSON.parse(snapshot.tables.level_announcement_outbox[0].payload), event);
+  assert.equal(typeof snapshot.sequences.xp_ledger.last_value, 'string');
+  assert.equal(snapshot.sequences.level_announcement_outbox.is_called, true);
+  assert.deepEqual(await admin.query('SELECT revision FROM ' + schema + '.xx_bot_state WHERE id=1'), before);
+  assert.equal((await admin.query('SELECT value FROM ' + schema + '.unrelated')).rows[0].value, 'leave me alone');
+});
