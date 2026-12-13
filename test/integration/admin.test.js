@@ -1609,3 +1609,76 @@ test("boost loss sends the configured template, removes access, logs and dedupli
   assert.equal(target.roles.cache.has(ROLE), false);
   assert.equal(log.length, 1);
 });
+
+test("booster DM tests deliver the configured templates to the caller without recording an event", async () => {
+  const f = fixture(), member = f.members.get(ALEX), messages = [];
+  member.send = async payload => { messages.push(payload); };
+  await f.run("booster", "boostmsg", "Thanks", "{USER}", "for", "{guild}");
+  await f.run("booster", "unboostmsg", "Goodbye", "{user}", "from", "{SERVER}");
+  const before = structuredClone(f.cfg.booster);
+  await f.run("booster", "dm", "test");
+  await f.run("unboost", "dm", "test");
+  await f.run("booster", "unboost", "dm", "test");
+  await f.run("booster", "dm", "test!");
+  await f.run("unboost", "dm", "test!");
+  assert.deepEqual(messages.map(m => m.content), [
+    `Thanks <@${ALEX}> for Orbit`, `Goodbye <@${ALEX}> from Orbit`, `Goodbye <@${ALEX}> from Orbit`,
+    `Thanks <@${ALEX}> for Orbit`, `Goodbye <@${ALEX}> from Orbit`,
+  ]);
+  assert.ok(messages.every(m => JSON.stringify(m.allowedMentions) === JSON.stringify({ parse: [] })));
+  assert.deepEqual(f.cfg.booster, before);
+  assert.equal(f.cfg.boosterState?.notifications, undefined);
+  assert.match(f.replies.at(-1).content, /enable Booster.*booster enable.*enable DMs.*booster dm on/i);
+  await f.run("booster", "dm", "test", "extra");
+  assert.equal(messages.length, 5);
+  assert.deepEqual(f.cfg.booster, before);
+});
+
+test("a test DM does not prevent a later real boost or unboost notification", async () => {
+  const f = fixture(), member = f.members.get(ALEX), messages = [];
+  member.send = async payload => { messages.push(payload.content); };
+  Object.assign(f.cfg.booster, { enabled: true, dm: true, boostThanks: true, boostMsg: "Welcome {user}", unboostMsg: "Bye {user}" });
+  await f.run("booster", "dm", "test");
+  await f.run("unboost", "dm", "test");
+  const update = client.listeners("guildMemberUpdate")[0];
+  member.premiumSince = new Date();
+  await update({ premiumSince: null }, member);
+  await update({ premiumSince: new Date() }, { ...member, premiumSince: null });
+  assert.deepEqual(messages, [`Welcome <@${ALEX}>`, `Bye <@${ALEX}>`, `Welcome <@${ALEX}>`, `Bye <@${ALEX}>`]);
+});
+
+test("booster DM test reports a delivery failure without changing settings", async () => {
+  const f = fixture();
+  f.members.get(ALEX).send = async () => { throw Object.assign(new Error("closed"), { code: 50007 }); };
+  const before = structuredClone(f.cfg.booster);
+  await f.run("booster", "dm", "test");
+  assert.match(f.replies.at(-1).content, /couldn't deliver.*DMs are open/i);
+  assert.deepEqual(f.cfg.booster, before);
+  assert.equal(f.cfg.boosterState?.notifications, undefined);
+});
+
+test("unboost test is administrator protected in command dispatch", async () => {
+  const f = fixture(); let sent = 0;
+  f.members.get(ALEX).send = async () => { sent++; };
+  f.msg.member.permissions = { has: () => false };
+  await client.listeners("messageCreate")[0]({ ...f.msg, content: ",unboost dm test" });
+  assert.equal(sent, 0);
+  assert.equal(cmds.get("unboost").perm, P.Administrator);
+});
+
+test("booster DM on and off control live boost and unboost deliveries", async () => {
+  const f = fixture(), member = f.members.get(ALEX), messages = [];
+  member.send = async payload => messages.push(payload.content);
+  Object.assign(f.cfg.booster, { enabled: true, boostMsg: "Boost {user}", unboostMsg: "Unboost {user}" });
+  const update = client.listeners("guildMemberUpdate")[0];
+  await f.run("booster", "dm", "off");
+  member.premiumSince = new Date();
+  await update({ premiumSince: null }, member);
+  await update({ premiumSince: new Date() }, { ...member, premiumSince: null });
+  assert.deepEqual(messages, []);
+  await f.run("booster", "dm", "on");
+  member.premiumSince = new Date(Date.now() + 1000);
+  await update({ premiumSince: null }, member);
+  await update({ premiumSince: new Date() }, { ...member, premiumSince: null });
+  assert.deepEqual(messages, [`Boost <@${ALEX}>`, `Unboost <@${ALEX}>`]);
+});

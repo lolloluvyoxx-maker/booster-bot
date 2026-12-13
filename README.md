@@ -138,7 +138,13 @@ Re-running the sync never reduces XP. Deleted announcements, levels that were ne
 
 To use a second server for perks, invite the bot there, then run `,booster perks <server ID>` and `,booster access <role ID>` from the main server. Use a role dedicated to this Booster setup. The bot needs **Manage Roles** and a higher role than each role it manages, in both servers. Enable **Server Members Intent**. Boosters must join the perks server before the bot can grant its role.
 
-When a member starts boosting, the bot sends the configured `,booster boostmsg` privately by default. `{guild}` and `{server}` both insert the main server name; `{user}` inserts the member mention. The staff channel receives the result card. Use `,booster dm off` to opt out of DMs. A current booster joining the perks server gets the approved role after the bot verifies their boost in the main server. Use `,booster doctor` to check the binding and `,booster sync` to repair access for current members.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:25083afdbccbcb8b0c02c06691211dfe7b654ea260d1ab21e5779924aebfcac2 -->
+
+When a member starts boosting, the bot sends the configured `,booster boostmsg` privately by default. Set the unboost message with `,booster unboostmsg <text>` and run `,booster dm on` to enable unboost DMs as well. Booster must be enabled with `,booster enable`. `{guild}` and `{server}` insert the main server name; `{user}` inserts the member mention. Run `,booster dm test` for a boost preview or `,unboost dm test` (also `,booster unboost dm test`) for an unboost preview. Each test sends the configured message only to the caller, even if live notifications are disabled; it does not change settings or record a boost event. Discord may reject DMs when a recipient has them closed. The staff channel receives the result card. Use `,booster dm off` to opt out of DMs. A current booster joining the perks server gets the approved role after the bot verifies their boost in the main server. Use `,booster doctor` to check the binding and `,booster sync` to repair access for current members.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 
