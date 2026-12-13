@@ -169,7 +169,8 @@ function paintBorder(ctx, x, y, w, h, r = 100) {
 const GENERAL_PAGE = 2;
 const PAGES = {
   1: { cat: "Booster", rows: [
-    ["booster", "[status|enable|disable|role|dm|boostmsg|unboostmsg|perks|access|log|exempt|sync|sweep|autosweep]", "booster perks: role + cross-server access (admin only)"],
+    ["booster", "[status|enable|disable|role|dm|unboost|boostmsg|unboostmsg|perks|access|log|exempt|sync|sweep|autosweep]", "booster perks and DM tests (admin only)"],
+    ["unboost", "dm test", "send yourself a test of the unboost DM (admin only)"],
   ] },
   2: { cat: "General", rows: [
     ["help", "[category|command]", "browse every command"],

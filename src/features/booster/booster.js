@@ -99,6 +99,24 @@ module.exports = function registerBooster({
   const approvedAccess = (source, pg, cfg) =>
     cfg.accessBinding === pg?.id + ":" + cfg.perksRoleId &&
     usableAccess(source, pg, cfg.perksRoleId);
+  const isDmTest = (value) => /^test!?$/i.test(value || "");
+  const sendBoostDm = (member, cfg, boosting) => member.send({
+    content: tpl(boosting ? cfg.boostMsg : cfg.unboostMsg, member),
+    allowedMentions: { parse: [] },
+  });
+  async function testBoostDm(m, cfg, boosting, p) {
+    try {
+      await sendBoostDm(m.member, cfg, boosting);
+    } catch (e) {
+      console.error("[boost DM test]", e.code || e.name);
+      return say(m, "Couldn't deliver the test DM. Check that your DMs are open and retry.");
+    }
+    const notes = [];
+    if (!cfg.enabled) notes.push(`enable Booster with ${p}booster enable for live events`);
+    if (boosting ? cfg.boostThanks === false : !cfg.dm)
+      notes.push(`enable DMs with ${p}booster dm on for live events`);
+    return say(m, `${boosting ? "Boost" : "Unboost"} test DM sent to you${notes.length ? " • " + notes.join(" • ") : ""}`);
+  }
   async function notifyBoost(member, cfg, boosting, left) {
     const runtime = (G(member.guild.id).boosterState ??= {});
     const events = (runtime.notifications ??= {});
@@ -116,9 +134,8 @@ module.exports = function registerBooster({
 
     const dm = !left && (boosting ? cfg.boostThanks !== false : cfg.dm);
     if (!dm) return {};
-    const content = tpl(boosting ? cfg.boostMsg : cfg.unboostMsg, member);
     try {
-      await member.send({ content, allowedMentions: { parse: [] } });
+      await sendBoostDm(member, cfg, boosting);
       return {};
     } catch(e) {
       console.error("[boost DM]", e.code || e.name);
@@ -630,7 +647,7 @@ module.exports = function registerBooster({
     const sub0 = (a[0] || "status").toLowerCase();
     const sub = { on: "enable", off: "disable" }[sub0] || sub0;
     const U =
-      "booster [status|enable|disable|role|dm|boostmsg|unboostmsg|perks|access|log|exempt|sync|sweep|autosweep]";
+      "booster [status|enable|disable|role|dm|unboost|boostmsg|unboostmsg|perks|access|log|exempt|sync|sweep|autosweep]";
     const off = (x) =>
       ["off", "none", "remove", "reset"].includes((x || "").toLowerCase());
 
@@ -809,10 +826,19 @@ module.exports = function registerBooster({
     }
     if (sub === "dm") {
       const v = (a[1] || "").toLowerCase();
+      if (isDmTest(v)) {
+        if (a.length !== 2) return usage(m, p, "booster dm test");
+        return testBoostDm(m, cfg, true, p);
+      }
       cfg.dm = v === "on" ? true : v === "off" ? false : cfg.boostThanks === false;
       cfg.boostThanks = cfg.dm;
       save();
       return ok(m, `boost DMs **${cfg.dm ? "on" : "off"}**`);
+    }
+    if (sub === "unboost") {
+      if (a.length !== 3 || a[1].toLowerCase() !== "dm" || !isDmTest(a[2]))
+        return usage(m, p, "booster unboost dm test");
+      return testBoostDm(m, cfg, false, p);
     }
     if (sub === "boostmsg" || sub === "unboostmsg") {
       const key = sub === "boostmsg" ? "boostMsg" : "unboostMsg";
@@ -1061,6 +1087,12 @@ module.exports = function registerBooster({
         ],
       ],
     });
+  });
+
+  def("unboost", P.Administrator, async (m, a, p) => {
+    if (a.length !== 2 || a[0].toLowerCase() !== "dm" || !isDmTest(a[1]))
+      return usage(m, p, "unboost dm test");
+    return testBoostDm(m, G(m.guild.id).booster, false, p);
   });
 
   return {
