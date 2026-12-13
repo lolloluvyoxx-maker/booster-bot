@@ -25,4 +25,4 @@ async function cached(key, fn) {
   if (pages.size > 500) pages.delete(pages.keys().next().value);
   return value;
 }
-module.exports = { renderLimited, cached };
+module.exports = { renderLimited, cached, clearCache: () => pages.clear() };

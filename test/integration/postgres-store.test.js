@@ -249,6 +249,7 @@ test('full PostgreSQL snapshot preserves bot tables, ledger, retry metadata and 
   const event = { id: 'pending-1', channelId: '42', userId: '2', content: 'level up' };
   store = await openPostgres(url.href, () => ({ guilds: { 1: { xp: { 2: { total: 100, last: 0, custom: 'kept' } }, booster: { dm: true }, boosterState: { pending: { 2: 123 }, notifications: { 2: 'active' }, audit: [{ id: '2' }] }, pendingLevelAnnouncements: [event] } }, afk: {}, extra: { keep: true } }));
   await store.deferLevelAnnouncement('1', event.id, 987654321);
+  await admin.query(`UPDATE ${schema}.member_xp SET reward_retry='false'::json WHERE guild_id='1' AND user_id='2'`);
   await admin.query(`INSERT INTO ${schema}.booster_state VALUES ('8', '{"precise":9007199254740993}')`);
   await admin.query(`INSERT INTO ${schema}.xp_ledger(guild_id,user_id,at,source,reason,delta,total)
     VALUES ('1','2','2026-01-02 03:04:05.123456+00','test','precision',1,101)`);
@@ -260,6 +261,8 @@ test('full PostgreSQL snapshot preserves bot tables, ledger, retry metadata and 
   assert.equal(snapshot.tables.xx_bot_state.length, 1);
   assert.equal(snapshot.tables.xx_pre_rows_backup.length, 1);
   assert.equal(snapshot.tables.member_xp[0].total, '100');
+  const logical = require('../../src/storage/postgres-store').snapshotState({ version: 1, jsonColumns: 'text', ...snapshot });
+  assert.equal(Object.hasOwn(logical.guilds['1'].xp['2'], 'rewardRetry'), false);
   assert.equal(JSON.parse(snapshot.tables.booster_state.find(row => row.guild_id === '1').data).booster.dm, true);
   assert.equal(JSON.parse(snapshot.tables.booster_member[0].data).since, 123);
   assert.equal(JSON.parse(snapshot.tables.booster_kick_audit[0].data).id, '2');
@@ -272,4 +275,87 @@ test('full PostgreSQL snapshot preserves bot tables, ledger, retry metadata and 
   assert.equal(snapshot.sequences.level_announcement_outbox.is_called, true);
   assert.deepEqual(await admin.query('SELECT revision FROM ' + schema + '.xx_bot_state WHERE id=1'), before);
   assert.equal((await admin.query('SELECT value FROM ' + schema + '.unrelated')).rows[0].value, 'leave me alone');
+});
+
+test('restore snapshot replaces bot tables atomically and rolls back invalid input', {
+  skip: !process.env.TEST_DATABASE_URL,
+}, async t => {
+  const admin = new Client({ connectionString: process.env.TEST_DATABASE_URL });
+  await admin.connect();
+  const schema = 'bot_restore_' + process.pid;
+  await admin.query('CREATE SCHEMA ' + schema);
+  const url = new URL(process.env.TEST_DATABASE_URL); url.searchParams.set('options', '-c search_path=' + schema);
+  let store;
+  t.after(async () => { await store?.close(); await admin.query('DROP SCHEMA ' + schema + ' CASCADE'); await admin.end(); });
+  const seed = { guilds: { '1': { xp: { '2': { total: 100, last: 8, custom: 'retained' } },
+    booster: { dm: true }, boosterState: { pending: { '2': 456 }, audit: [{ id: '2' }] },
+    pendingLevelAnnouncements: [{ id: 'restore-1', channelId: '3', content: 'level up' }] } }, afk: { x: { reason: 'away' } } };
+  store = await openPostgres(url.href, () => seed);
+  await store.deferLevelAnnouncement('1', 'restore-1', 987654321);
+  await admin.query(`INSERT INTO ${schema}.booster_state VALUES ('8', '{"precise":9007199254740993}')`);
+  await admin.query(`INSERT INTO ${schema}.xp_ledger(guild_id,user_id,at,source,reason,delta,total)
+    VALUES ('1','2','2026-01-02 03:04:05.123456+00','test','precision',1,101)`);
+  const original = { version: 1, jsonColumns: 'text', ...await store.exportSnapshot() };
+  await admin.query('CREATE TABLE ' + schema + '.unrelated (value text)');
+  await admin.query(`INSERT INTO ${schema}.unrelated VALUES ('untouched')`);
+  assert.equal(await store.hasUnmanagedTables(), true);
+  await store.award('1', '2', 10, 0);
+  const before = await store.exportSnapshot();
+  const invalid = structuredClone(original); invalid.sequences.xp_ledger.last_value = '0';
+  await assert.rejects(store.restoreSnapshot(invalid), /Inconsistent PostgreSQL sequence/);
+  assert.deepEqual(await store.exportSnapshot(), before);
+  await assert.rejects(admin.query('DELETE FROM ' + schema + '.xp_ledger'), /append-only/);
+  await store.restoreSnapshot(original);
+  const restored = await store.exportSnapshot();
+  assert.deepEqual(restored.tables, original.tables);
+  assert.equal((await admin.query('SELECT value FROM ' + schema + '.unrelated')).rows[0].value, 'untouched');
+  await admin.query(`DROP TABLE ${schema}.unrelated`);
+  assert.equal(await store.hasUnmanagedTables(), false);
+  await store.close(); store = null;
+  store = await openPostgres(url.href, () => assert.fail());
+  assert.equal(store.data.guilds['1'].xp['2'].total, 100);
+  assert.equal(store.data.guilds['1'].xp['2'].custom, 'retained');
+  assert.equal(store.data.guilds['1'].boosterState.pending['2'], 456);
+  assert.deepEqual(store.data.afk, seed.afk);
+  assert.deepEqual(await store.pendingLevelAnnouncements('1', 987654321), seed.guilds['1'].pendingLevelAnnouncements);
+  await store.award('1', '2', 5, 0);
+  const history = await store.history('1', '2');
+  assert.equal(history[0].total, '105');
+  assert.ok(BigInt(history[0].id) > BigInt(original.tables.xp_ledger.at(-1).id));
+});
+
+test('restore logical backup retains available state, XP history and queued announcements', {
+  skip: !process.env.TEST_DATABASE_URL,
+}, async t => {
+  const admin = new Client({ connectionString: process.env.TEST_DATABASE_URL }); await admin.connect();
+  const schema = 'bot_restore_logical_' + process.pid; await admin.query('CREATE SCHEMA ' + schema);
+  const url = new URL(process.env.TEST_DATABASE_URL); url.searchParams.set('options', '-c search_path=' + schema);
+  let store;
+  t.after(async () => { await store?.close(); await admin.query('DROP SCHEMA ' + schema + ' CASCADE'); await admin.end(); });
+  store = await openPostgres(url.href, () => ({ guilds: {}, afk: {} }));
+  const input = { guilds: { '1': { prefix: ',', xp: { '2': { total: 88, last: 7, extra: 'kept' } },
+    booster: { dm: true }, boosterState: { pending: { '2': 123 }, audit: [{ id: '2' }] },
+    pendingLevelAnnouncements: [{ id: 'pending-1', retryAt: 12345, content: 'level up' }] } },
+    afk: { '1-2': { reason: 'away' } }, extra: { important: true },
+    xpLedger: [{ id: 'legacy-uuid', source: 'file', delta: 1 },
+      { id: '5', guild_id: '1', user_id: '2', at: '2026-01-01T00:00:00.000Z', source: 'chat', actor: null, reason: 'test', delta: '88', total: '88', undo_of: null }] };
+  await store.restoreLogical(input);
+  await store.close(); store = null;
+  store = await openPostgres(url.href, () => assert.fail());
+  assert.equal(store.data.guilds['1'].xp['2'].total, 88);
+  assert.equal(store.data.guilds['1'].xp['2'].extra, 'kept');
+  assert.deepEqual(store.data.xpLedger, input.xpLedger.slice(0, 1));
+  assert.equal((await store.history('1', '2'))[0].id, '5');
+  assert.deepEqual(await store.pendingLevelAnnouncements('1', 12345), input.guilds['1'].pendingLevelAnnouncements);
+  assert.equal(store.data.guilds['1'].boosterState.pending['2'], 123);
+  assert.deepEqual(store.data.afk, input.afk);
+  assert.deepEqual(store.data.extra, input.extra);
+  const before = await store.exportSnapshot();
+  const invalid = structuredClone(input);
+  invalid.guilds['1'].pendingLevelAnnouncements.push(invalid.guilds['1'].pendingLevelAnnouncements[0]);
+  await assert.rejects(store.restoreLogical(invalid), { code: '23505' });
+  assert.deepEqual(await store.exportSnapshot(), before);
+  await assert.rejects(admin.query('DELETE FROM ' + schema + '.xp_ledger'), /append-only/);
+  assert.equal((await store.award('1', '2', 1, 0)).total, 89);
+  assert.equal((await store.history('1', '2'))[0].id, '6');
 });

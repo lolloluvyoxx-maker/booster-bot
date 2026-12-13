@@ -56,6 +56,38 @@ function split(data) {
   }
   return { base: { ...data, guilds }, xp, boosters, boostMembers, audits };
 }
+function snapshotState(snapshot) {
+  const t = snapshot?.tables;
+  if (snapshot?.version !== 1 || snapshot.jsonColumns !== "text" || !t ||
+      !["xx_bot_state", "member_xp", "booster_state", "booster_member", "booster_kick_audit", "xp_ledger", "level_announcement_outbox"].every(k => Array.isArray(t[k])) ||
+      t.xx_bot_state.length !== 1) throw new Error("Invalid PostgreSQL snapshot");
+  const json = value => typeof value === "string" ? JSON.parse(value) : value;
+  const data = json(t.xx_bot_state[0].data);
+  if (!data || typeof data !== "object" || !data.guilds || !data.afk) throw new Error("Invalid bot state snapshot");
+  for (const r of t.member_xp) {
+    const g = (data.guilds[r.guild_id] ??= {});
+    const retry = r.reward_retry == null ? null : json(r.reward_retry);
+    (g.xp ??= {})[r.user_id] = { ...json(r.extra), total: safe(r.total, "XP"), last: safe(r.last_award_at, "award timestamp"),
+      ...(r.synced_reward_level ? { syncedRewardLevel: r.synced_reward_level } : {}),
+      ...(retry ? { rewardRetry: retry } : {}) };
+  }
+  for (const r of t.booster_state) Object.assign((data.guilds[r.guild_id] ??= {}), json(r.data));
+  for (const r of t.booster_member) {
+    const st = ((data.guilds[r.guild_id] ??= {}).boosterState ??= {}), member = json(r.data);
+    if (member.since != null) (st.pending ??= {})[r.user_id] = member.since;
+    if (member.notification != null) (st.notifications ??= {})[r.user_id] = member.notification;
+  }
+  for (const r of t.booster_kick_audit) {
+    const st = ((data.guilds[r.guild_id] ??= {}).boosterState ??= {});
+    (st.audit ??= []).push(json(r.data));
+  }
+  data.xpLedger = [...(data.xpLedger || []), ...t.xp_ledger];
+  for (const { guild_id, payload } of t.level_announcement_outbox) {
+    const g = (data.guilds[guild_id] ??= {});
+    (g.pendingLevelAnnouncements ??= []).push(json(payload));
+  }
+  return data;
+}
 const schema = `
 CREATE TABLE IF NOT EXISTS xx_bot_state(id integer PRIMARY KEY CHECK(id=1),data json NOT NULL,revision bigint NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS xx_pre_rows_backup(id integer PRIMARY KEY,data json NOT NULL,created_at timestamptz NOT NULL DEFAULT now());
@@ -298,6 +330,13 @@ async function openPostgres(connectionString, seed, { onLost } = {}) {
           });
           previous = parts;
         }),
+      hasUnmanagedTables: () => run(async () => (await c.query(`SELECT EXISTS (
+        SELECT 1 FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace
+        WHERE t.relkind IN ('r','p','f') AND n.nspname NOT LIKE 'pg\\_%' ESCAPE '\\'
+          AND n.nspname <> 'information_schema' AND (
+            n.nspname <> current_schema() OR t.relname <> ALL($1::text[])
+          )) AS present`, [["xx_bot_state", "xx_pre_rows_backup", "member_xp", "xp_ledger",
+        "booster_state", "booster_member", "booster_kick_audit", "level_announcement_outbox"]])).rows[0].present),
       history: (g, u) =>
         run(
           async () =>
@@ -319,6 +358,128 @@ async function openPostgres(connectionString, seed, { onLost } = {}) {
               )
             ).rows[0],
         ),
+      // Restore older logical exports which do not contain SQL snapshots.
+      // Fields that those exports did not record cannot be reconstructed.
+      restoreLogical: (state) => run(async () => {
+        if (!state || typeof state !== "object" || !state.guilds || !state.afk ||
+            (state.xpLedger !== undefined && !Array.isArray(state.xpLedger)))
+          throw new Error("Invalid logical database backup");
+        const data = structuredClone(state);
+        const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
+        if (!object(data.guilds) || !object(data.afk) || Object.entries(data.guilds).some(([id, guild]) =>
+          !/^\d{1,20}$/.test(id) || !object(guild) || ["xp", "booster", "boosterState"].some(key =>
+            Object.hasOwn(guild, key) && !object(guild[key]))))
+          throw new Error("Invalid logical database structure");
+        const ledger = data.xpLedger || [];
+        if (ledger.some(entry => !entry || typeof entry !== "object" ||
+            (typeof entry.id === "number" && !Number.isSafeInteger(entry.id)) ||
+            (typeof entry.undo_of === "number" && !Number.isSafeInteger(entry.undo_of))))
+          throw new Error("Invalid ledger data");
+        const sqlLedger = ledger.filter(entry => /^\d+$/.test(String(entry?.id ?? "")));
+        sqlLedger.sort((a,b) => BigInt(a.id) < BigInt(b.id) ? -1 : BigInt(a.id) > BigInt(b.id) ? 1 : 0);
+        const fileLedger = ledger.filter(entry => !/^\d+$/.test(String(entry?.id ?? "")));
+        if (Object.hasOwn(data, "xpLedger")) data.xpLedger = fileLedger;
+        const parts = split(data);
+        const before = previous;
+        try {
+          await tx(async () => {
+            await c.query("LOCK TABLE xx_bot_state,xx_pre_rows_backup,member_xp,xp_ledger,booster_state,booster_member,booster_kick_audit,level_announcement_outbox IN ACCESS EXCLUSIVE MODE");
+            await c.query("ALTER TABLE member_xp DISABLE TRIGGER xx_xp_after_write");
+            await c.query("ALTER TABLE xp_ledger DISABLE TRIGGER xx_no_history_changes");
+            for (const name of ["level_announcement_outbox", "booster_kick_audit", "booster_member", "booster_state", "xp_ledger", "member_xp", "xx_pre_rows_backup", "xx_bot_state"])
+              await c.query(`DELETE FROM ${name}`);
+            await c.query("INSERT INTO xx_bot_state(id,data) VALUES (1,$1)", [JSON.stringify(parts.base)]);
+            await c.query("INSERT INTO xx_pre_rows_backup(id,data) VALUES (1,$1)", [JSON.stringify(data)]);
+            previous = { xp: new Map(), boosters: new Map(), boostMembers: new Map(), audits: new Map() };
+            await persist(parts);
+            let maxId = 0n;
+            for (const row of sqlLedger) {
+              const id = BigInt(row.id);
+              if (id < 1n || id >= 9223372036854775807n) throw new Error("Invalid ledger id");
+              if (id > maxId) maxId = id;
+              await c.query(`INSERT INTO xp_ledger(id,guild_id,user_id,at,source,actor,reason,delta,total,undo_of)
+                OVERRIDING SYSTEM VALUE VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+                [row.id,row.guild_id,row.user_id,row.at,row.source,row.actor ?? null,row.reason,row.delta,row.total,row.undo_of ?? null]);
+            }
+            let ordinal = 0;
+            for (const [guild, entry] of Object.entries(data.guilds)) {
+              if (entry.pendingLevelAnnouncements !== undefined && !Array.isArray(entry.pendingLevelAnnouncements))
+                throw new Error("Invalid announcement queue");
+              for (const payload of entry.pendingLevelAnnouncements || []) {
+                if (!payload || typeof payload.id !== "string" || !payload.id) throw new Error("Invalid announcement");
+                const retry = safe(payload.retryAt ?? 0, "announcement retry");
+                await c.query(`INSERT INTO level_announcement_outbox(ordinal,guild_id,id,payload,retry_at)
+                  OVERRIDING SYSTEM VALUE VALUES($1,$2,$3,$4,$5)`, [++ordinal,guild,payload.id,JSON.stringify(payload),retry]);
+              }
+            }
+            for (const [name, column, next] of [["xp_ledger", "id", maxId + 1n], ["level_announcement_outbox", "ordinal", BigInt(ordinal) + 1n]]) {
+              const { rows: [row] } = await c.query(`SELECT quote_ident(n.nspname) || '.' || quote_ident(s.relname) AS name
+                FROM pg_class s JOIN pg_namespace n ON n.oid=s.relnamespace
+                WHERE s.oid=pg_get_serial_sequence($1,$2)::regclass`, [name, column]);
+              if (!row?.name) throw new Error("Missing database sequence");
+              await c.query(`ALTER SEQUENCE ${row.name} RESTART WITH ${next}`);
+            }
+            await c.query("ALTER TABLE xp_ledger ENABLE TRIGGER xx_no_history_changes");
+            await c.query("ALTER TABLE member_xp ENABLE TRIGGER xx_xp_after_write");
+          });
+        } finally { previous = before; }
+      }),
+      // The caller must quiesce the bot and reopen the store after restoring:
+      // its in-memory write cache belongs to the previous database state.
+      restoreSnapshot: (snapshot) => run(() => tx(async () => {
+        const names = ["xx_bot_state", "xx_pre_rows_backup", "member_xp", "xp_ledger",
+          "booster_state", "booster_member", "booster_kick_audit", "level_announcement_outbox"];
+        if (snapshot?.version !== 1 || snapshot.jsonColumns !== "text" || !snapshot.tables ||
+            names.some(name => !Array.isArray(snapshot.tables[name])) ||
+            Object.keys(snapshot.tables).length !== names.length || snapshot.tables.xx_bot_state.length !== 1 ||
+            snapshot.tables.xx_bot_state[0]?.id !== 1) throw new Error("Invalid PostgreSQL snapshot");
+        const tableColumns = {};
+        for (const name of names) {
+          const { rows } = await c.query(`SELECT attname FROM pg_attribute
+            WHERE attrelid = to_regclass($1) AND attnum > 0 AND NOT attisdropped ORDER BY attnum`, [name]);
+          const columns = rows.map(row => row.attname);
+          if (!columns.length || columns.some(column => !/^[a-z_][a-z0-9_]*$/i.test(column)))
+            throw new Error("Unsupported PostgreSQL schema");
+          for (const row of snapshot.tables[name]) {
+            if (!row || typeof row !== "object" || Array.isArray(row) ||
+                Object.keys(row).length !== columns.length || columns.some(column => !Object.hasOwn(row, column)) ||
+                Object.values(row).some(value => value !== null && !["string", "number", "boolean"].includes(typeof value)))
+              throw new Error("Snapshot columns do not match PostgreSQL schema");
+          }
+          tableColumns[name] = columns;
+        }
+        await c.query(`LOCK TABLE ${names.join(",")} IN ACCESS EXCLUSIVE MODE`);
+        await c.query("ALTER TABLE member_xp DISABLE TRIGGER xx_xp_after_write");
+        await c.query("ALTER TABLE xp_ledger DISABLE TRIGGER xx_no_history_changes");
+        for (const name of [...names].reverse()) await c.query(`DELETE FROM ${name}`);
+        for (const name of names) {
+          const columns = tableColumns[name], rows = snapshot.tables[name];
+          for (let offset = 0; offset < rows.length; offset += 100) {
+            const values = [], tuples = rows.slice(offset, offset + 100).map(row => {
+              const params = columns.map(column => { values.push(row[column]); return "$" + values.length; });
+              return `(${params.join(",")})`;
+            });
+            const quoted = columns.map(column => `"${column}"`).join(",");
+            await c.query(`INSERT INTO ${name} (${quoted}) OVERRIDING SYSTEM VALUE VALUES ${tuples.join(",")}`, values);
+          }
+        }
+        for (const [name, column] of [["xp_ledger", "id"], ["level_announcement_outbox", "ordinal"]]) {
+          const sequence = snapshot.sequences?.[name];
+          if (!sequence || !/^\d+$/.test(sequence.last_value) || typeof sequence.is_called !== "boolean")
+            throw new Error("Invalid PostgreSQL sequence");
+          const next = BigInt(sequence.last_value) + (sequence.is_called ? 1n : 0n);
+          if (next < 1n || next > 9223372036854775807n || snapshot.tables[name].some(row => BigInt(row[column]) >= next))
+            throw new Error("Inconsistent PostgreSQL sequence");
+          const { rows: [row] } = await c.query(`SELECT quote_ident(n.nspname) || '.' || quote_ident(s.relname) AS name
+            FROM pg_class s JOIN pg_namespace n ON n.oid=s.relnamespace
+            WHERE s.oid=pg_get_serial_sequence($1,$2)::regclass`, [name, column]);
+          if (!row?.name) throw new Error("Missing database sequence");
+          // ALTER SEQUENCE RESTART is transactional, unlike setval().
+          await c.query(`ALTER SEQUENCE ${row.name} RESTART WITH ${next}`);
+        }
+        await c.query("ALTER TABLE xp_ledger ENABLE TRIGGER xx_no_history_changes");
+        await c.query("ALTER TABLE member_xp ENABLE TRIGGER xx_xp_after_write");
+      })),
       // Capture bot-owned SQL rows in one consistent database snapshot. This
       // complements the logical JSON export with fields not hydrated into memory.
       exportSnapshot: () => run(() => tx(async () => {
@@ -466,4 +627,4 @@ async function openPostgres(connectionString, seed, { onLost } = {}) {
     throw e;
   }
 }
-module.exports = { openPostgres };
+module.exports = { openPostgres, snapshotState };

@@ -44,7 +44,7 @@ test("bot owner gets a complete export and inspection by DM without altering XP,
   assert.deepEqual(exported.data, state);
   assert.equal(f.replies[0].content, "Sent by DM.");
   assert.equal(f.replies[0].files, undefined);
-  await f.run("read");
+  await f.run("inspect");
   assert.match(f.dms[1].content, /AFK records: 2/);
   const csv = f.dms[2].files[0].attachment.toString();
   assert.match(csv, new RegExp(`"${guildId}","${owner}","200"`));
@@ -54,7 +54,7 @@ test("bot owner gets a complete export and inspection by DM without altering XP,
   exported.data.guilds[guildId].xp = {};
   t.mock.method(global, "fetch", async () => new Response(JSON.stringify(exported)));
   f.message.attachments.set("file", { name: file.name, url: "https://cdn.discordapp.com/attachments/1/2/backup.json" });
-  await dispatch({ ...f.message, guild: null, content: ",db read" });
+  await dispatch({ ...f.message, guild: null, content: ",db inspect" });
   assert.match(f.dms[4].content, /XP records: 1/);
   assert.doesNotMatch(f.dms[5].files[0].attachment.toString(), new RegExp(owner));
   assert.equal(G(guildId).xp[owner].total, 200);
@@ -73,9 +73,9 @@ test("rejects guild owners and handles invalid backups; closed DMs never send da
   t.mock.method(global, "fetch", async () => new Response(JSON.stringify({
     schemaVersion: 2, data: { guilds: [], afk: {} },
   })));
-  await f.run("read");
-  assert.match(f.replies.at(-1).content, /Inspect backups in a DM/);
-  await dispatch({ ...f.message, guild: null, content: ",db read" });
+  await f.run("inspect");
+  assert.match(f.replies.at(-1).content, /Upload the backup and run/);
+  await dispatch({ ...f.message, guild: null, content: ",db inspect" });
   assert.match(f.replies.at(-1).content, /Couldn't read/);
   assert.equal(f.dms.length, 0);
 
@@ -99,7 +99,7 @@ test("large exports are compressed without dropping records and can be read back
   assert.deepEqual(decoded.data.guilds[other], state.guilds[other]);
   t.mock.method(global, "fetch", async () => new Response(file.attachment));
   f.message.attachments.set("file", { name: file.name, url: "https://cdn.discordapp.com/attachments/1/2/backup.json.gz" });
-  await dispatch({ ...f.message, guild: null, content: ",db read" });
+  await dispatch({ ...f.message, guild: null, content: ",db inspect" });
   assert.match(f.dms[1].content, /Servers: 2/);
   assert.equal(f.dms[3].files[0].name, "xx-db.json.gz");
   assert.equal(JSON.parse(gunzipSync(f.dms[3].files[0].attachment)).data.guilds[guildId].large, guild.large);
@@ -115,7 +115,7 @@ test("looks up application ownership when the gateway has not populated it", asy
     requests++;
     return { owner: { ownerId: owner, id: other } };
   } } };
-  await f.run("read");
+  await f.run("inspect");
   assert.equal(requests, 1);
   assert.equal(f.dms.length, 3);
   assert.match(f.dms[0].content, /Current bot database/);
@@ -131,7 +131,7 @@ test("reads every XP entry from a legacy server backup and keeps the live databa
   } };
   t.mock.method(global, "fetch", async () => new Response(JSON.stringify(backup)));
   f.message.attachments.set("file", { name: "backup.json", url: "https://cdn.discordapp.com/attachments/1/2/backup.json" });
-  await dispatch({ ...f.message, guild: null, content: ",db read" });
+  await dispatch({ ...f.message, guild: null, content: ",db inspect" });
   assert.match(f.dms[0].content, /XP records: 2467/);
   const rows = f.dms[1].files[0].attachment.toString().trim().split("\r\n");
   assert.equal(rows.length, 2468);
@@ -150,7 +150,7 @@ test("XP report preserves invalid records and neutralizes spreadsheet formulas",
   }, afk: {} } };
   t.mock.method(global, "fetch", async () => new Response(JSON.stringify(backup)));
   f.message.attachments.set("file", { name: "backup.json", url: "https://cdn.discordapp.com/attachments/1/2/backup.json" });
-  await dispatch({ ...f.message, guild: null, content: ",db read" });
+  await dispatch({ ...f.message, guild: null, content: ",db inspect" });
   const csv = f.dms[1].files[0].attachment.toString();
   assert.match(csv, /"'=formula","not a number","","","","20"/);
   assert.deepEqual(JSON.parse(f.dms[2].files[0].attachment.toString()).data, backup.data);
@@ -163,7 +163,7 @@ test('read preserves every backup envelope field and PostgreSQL snapshot metadat
     data: { guilds: { [guildId]: { xp: {} } }, afk: {} } };
   t.mock.method(global, 'fetch', async () => new Response(JSON.stringify(backup)));
   f.message.attachments.set('file', { name: 'backup.json', url: 'https://cdn.discordapp.com/attachments/1/2/backup.json' });
-  await dispatch({ ...f.message, guild: null, content: ',db read' });
+  await dispatch({ ...f.message, guild: null, content: ',db inspect' });
   const copy = JSON.parse(f.dms[2].files[0].attachment.toString());
   assert.deepEqual(copy, backup);
   assert.equal(fs.readFileSync(process.env.CONFIG_PATH, 'utf8'), original);
@@ -180,14 +180,14 @@ test("reads a multipart export in any order and reports missing or duplicate par
     url: `https://cdn.discordapp.com/attachments/1/2/${index}`, size: chunks[index - 1].length });
   f.message.attachments.set('second', part(2));
   f.message.attachments.set('first', part(1));
-  await dispatch({ ...f.message, guild: null, content: ',db read' });
+  await dispatch({ ...f.message, guild: null, content: ',db inspect' });
   assert.deepEqual(JSON.parse(f.dms[2].files[0].attachment.toString()), backup);
   assert.equal(fs.readFileSync(process.env.CONFIG_PATH, 'utf8'), original);
   f.message.attachments.delete('first');
-  await dispatch({ ...f.message, guild: null, content: ',db read' });
+  await dispatch({ ...f.message, guild: null, content: ',db inspect' });
   assert.match(f.replies.at(-1).content, /parts are missing/);
   f.message.attachments.set('duplicate', part(2));
-  await dispatch({ ...f.message, guild: null, content: ',db read' });
+  await dispatch({ ...f.message, guild: null, content: ',db inspect' });
   assert.match(f.replies.at(-1).content, /duplicated/);
 });
 
@@ -196,13 +196,13 @@ test("read explains corrupt and unsupported backup files without changing data",
   let data = Buffer.from('not a gzip');
   t.mock.method(global, 'fetch', async () => new Response(data));
   f.message.attachments.set('file', { name: 'backup.json.gz', url: 'https://cdn.discordapp.com/attachments/1/2/backup.json.gz' });
-  await dispatch({ ...f.message, guild: null, content: ',db read' });
+  await dispatch({ ...f.message, guild: null, content: ',db inspect' });
   assert.match(f.replies.at(-1).content, /gzip file is damaged/);
   f.message.attachments.get('file').name = 'backup.json';
-  await dispatch({ ...f.message, guild: null, content: ',db read' });
+  await dispatch({ ...f.message, guild: null, content: ',db inspect' });
   assert.match(f.replies.at(-1).content, /not valid JSON/);
   data = Buffer.from(JSON.stringify({ schemaVersion: 2, data: { other: true } }));
-  await dispatch({ ...f.message, guild: null, content: ',db read' });
+  await dispatch({ ...f.message, guild: null, content: ',db inspect' });
   assert.match(f.replies.at(-1).content, /not a recognized bot backup/);
   assert.equal(fs.readFileSync(process.env.CONFIG_PATH, 'utf8'), original);
 });
@@ -234,12 +234,81 @@ test('replying to a multipart bot export reads all consecutive DM parts, includi
   } };
   f.message.reference = { messageId: source.id };
   f.message.fetchReference = async () => source;
-  await dispatch({ ...f.message, guild: null, content: ',db read' });
+  await dispatch({ ...f.message, guild: null, content: ',db inspect' });
   assert.equal(reads, 1);
   assert.deepEqual(JSON.parse(f.dms[2].files[0].attachment.toString()), backup);
   assert.equal(fs.readFileSync(process.env.CONFIG_PATH, 'utf8'), original);
   messages[4].content = 'not an export part';
-  await dispatch({ ...f.message, guild: null, content: ',db read' });
+  await dispatch({ ...f.message, guild: null, content: ',db inspect' });
   assert.match(f.replies.at(-1).content, /messages are missing or interrupted/);
   assert.equal(f.dms.length, 3);
+});
+
+test('db read sends the previous database first and atomically replaces local data', async t => {
+  const f = fixture();
+  const replacement = { guilds: { [guildId]: { xp: { [owner]: { total: 999, last: 42 } }, custom: 'restored' } },
+    afk: { test: { reason: 'back' } }, extra: { kept: true } };
+  const backup = { schemaVersion: 2, exportedAt: '2026-01-01T00:00:00.000Z', data: replacement };
+  t.mock.method(global, 'fetch', async () => new Response(JSON.stringify(backup)));
+  f.message.attachments.set('file', { name: 'backup.json', url: 'https://cdn.discordapp.com/attachments/1/2/backup.json' });
+  const originalSend = f.message.author.send;
+  let sentBeforeWrite = false;
+  f.message.author.send = async payload => {
+    assert.equal(fs.readFileSync(process.env.CONFIG_PATH, 'utf8'), original);
+    sentBeforeWrite = true;
+    return originalSend(payload);
+  };
+  await dispatch({ ...f.message, guild: null, content: ',db read' });
+  assert.equal(sentBeforeWrite, true);
+  assert.equal(JSON.parse(f.dms[0].files[0].attachment.toString()).data.guilds[guildId].xp[owner].total, 200);
+  assert.deepEqual(JSON.parse(fs.readFileSync(process.env.CONFIG_PATH, 'utf8')), replacement);
+  assert.equal(G(guildId).xp[owner].total, 999);
+  assert.match(f.replies.at(-1).content, /Database replaced/);
+});
+
+test('db read does not overwrite if the pre-restore backup cannot be delivered', async t => {
+  const f = fixture();
+  const before = fs.readFileSync(process.env.CONFIG_PATH, 'utf8');
+  const backup = { schemaVersion: 2, data: { guilds: {}, afk: {} } };
+  t.mock.method(global, 'fetch', async () => new Response(JSON.stringify(backup)));
+  f.message.attachments.set('file', { name: 'backup.json', url: 'https://cdn.discordapp.com/attachments/1/2/backup.json' });
+  f.message.author.send = async () => { throw new Error('closed DMs'); };
+  await dispatch({ ...f.message, guild: null, content: ',db read' });
+  assert.match(f.replies.at(-1).content, /Couldn't send the safety backup/);
+  assert.equal(fs.readFileSync(process.env.CONFIG_PATH, 'utf8'), before);
+  assert.equal(G(guildId).xp[owner].total, 999);
+});
+
+test('db read refuses to restore when its safety backup would be too large to read back', async t => {
+  const f = fixture(), guild = G(guildId);
+  const before = fs.readFileSync(process.env.CONFIG_PATH, 'utf8');
+  guild.largeSafetyData = 'x'.repeat(128 * 1024 * 1024);
+  t.after(() => { delete guild.largeSafetyData; });
+  t.mock.method(global, 'fetch', async () => new Response(JSON.stringify({ schemaVersion: 2, data: { guilds: {}, afk: {} } })));
+  f.message.attachments.set('file', { name: 'backup.json', url: 'https://cdn.discordapp.com/attachments/1/2/backup.json' });
+  await dispatch({ ...f.message, guild: null, content: ',db read' });
+  assert.match(f.replies.at(-1).content, /safety backup exceeds the restore size limit/);
+  assert.equal(f.dms.length, 0);
+  assert.equal(fs.readFileSync(process.env.CONFIG_PATH, 'utf8'), before);
+});
+
+test('db read rejects missing, invalid, non-owner and server-channel inputs without writing', async t => {
+  const f = fixture(), before = fs.readFileSync(process.env.CONFIG_PATH, 'utf8');
+  await f.run('read');
+  assert.match(f.replies.at(-1).content, /Attach the backup in DM/);
+  f.message.attachments.set('file', { name: 'backup.json', url: 'https://cdn.discordapp.com/attachments/1/2/backup.json' });
+  let downloads = 0;
+  t.mock.method(global, 'fetch', async () => { downloads++; return new Response('not json'); });
+  await f.run('read');
+  assert.match(f.replies.at(-1).content, /Upload the backup and run/);
+  assert.equal(downloads, 0);
+  f.message.author.id = other;
+  await dispatch({ ...f.message, guild: null, content: ',db read' });
+  assert.match(f.replies.at(-1).content, /Only the bot owner/);
+  assert.equal(downloads, 0);
+  f.message.author.id = owner;
+  await dispatch({ ...f.message, guild: null, content: ',db read' });
+  assert.match(f.replies.at(-1).content, /not valid JSON/);
+  assert.equal(f.dms.length, 0);
+  assert.equal(fs.readFileSync(process.env.CONFIG_PATH, 'utf8'), before);
 });
