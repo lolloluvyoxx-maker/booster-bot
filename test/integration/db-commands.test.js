@@ -155,3 +155,91 @@ test("XP report preserves invalid records and neutralizes spreadsheet formulas",
   assert.match(csv, /"'=formula","not a number","","","","20"/);
   assert.deepEqual(JSON.parse(f.dms[2].files[0].attachment.toString()).data, backup.data);
 });
+
+test('read preserves every backup envelope field and PostgreSQL snapshot metadata', async t => {
+  const f = fixture();
+  const backup = { schemaVersion: 2, exportedAt: '2026-01-02T03:04:05.000Z', futureMetadata: { custom: ['kept'] },
+    postgresSnapshot: { version: 1, tables: { level_announcement_outbox: [{ ordinal: '7', retry_at: '987654321', payload: { id: 'p' } }] }, sequences: { xp_ledger: { last_value: '22', is_called: true } } },
+    data: { guilds: { [guildId]: { xp: {} } }, afk: {} } };
+  t.mock.method(global, 'fetch', async () => new Response(JSON.stringify(backup)));
+  f.message.attachments.set('file', { name: 'backup.json', url: 'https://cdn.discordapp.com/attachments/1/2/backup.json' });
+  await dispatch({ ...f.message, guild: null, content: ',db read' });
+  const copy = JSON.parse(f.dms[2].files[0].attachment.toString());
+  assert.deepEqual(copy, backup);
+  assert.equal(fs.readFileSync(process.env.CONFIG_PATH, 'utf8'), original);
+});
+
+test("reads a multipart export in any order and reports missing or duplicate parts", async t => {
+  const f = fixture();
+  const backup = { schemaVersion: 2, exportedAt: '2026-01-02T03:04:05.000Z', data: state, note: { preserved: true } };
+  const compressed = require('node:zlib').gzipSync(Buffer.from(JSON.stringify(backup)));
+  const midpoint = Math.ceil(compressed.length / 2);
+  const chunks = [compressed.subarray(0, midpoint), compressed.subarray(midpoint)];
+  t.mock.method(global, 'fetch', async url => new Response(chunks[Number(new URL(url).pathname.at(-1)) - 1]));
+  const part = index => ({ name: `xx-db.json.gz.part-00${index}-of-002`,
+    url: `https://cdn.discordapp.com/attachments/1/2/${index}`, size: chunks[index - 1].length });
+  f.message.attachments.set('second', part(2));
+  f.message.attachments.set('first', part(1));
+  await dispatch({ ...f.message, guild: null, content: ',db read' });
+  assert.deepEqual(JSON.parse(f.dms[2].files[0].attachment.toString()), backup);
+  assert.equal(fs.readFileSync(process.env.CONFIG_PATH, 'utf8'), original);
+  f.message.attachments.delete('first');
+  await dispatch({ ...f.message, guild: null, content: ',db read' });
+  assert.match(f.replies.at(-1).content, /parts are missing/);
+  f.message.attachments.set('duplicate', part(2));
+  await dispatch({ ...f.message, guild: null, content: ',db read' });
+  assert.match(f.replies.at(-1).content, /duplicated/);
+});
+
+test("read explains corrupt and unsupported backup files without changing data", async t => {
+  const f = fixture();
+  let data = Buffer.from('not a gzip');
+  t.mock.method(global, 'fetch', async () => new Response(data));
+  f.message.attachments.set('file', { name: 'backup.json.gz', url: 'https://cdn.discordapp.com/attachments/1/2/backup.json.gz' });
+  await dispatch({ ...f.message, guild: null, content: ',db read' });
+  assert.match(f.replies.at(-1).content, /gzip file is damaged/);
+  f.message.attachments.get('file').name = 'backup.json';
+  await dispatch({ ...f.message, guild: null, content: ',db read' });
+  assert.match(f.replies.at(-1).content, /not valid JSON/);
+  data = Buffer.from(JSON.stringify({ schemaVersion: 2, data: { other: true } }));
+  await dispatch({ ...f.message, guild: null, content: ',db read' });
+  assert.match(f.replies.at(-1).content, /not a recognized bot backup/);
+  assert.equal(fs.readFileSync(process.env.CONFIG_PATH, 'utf8'), original);
+});
+
+test('replying to a multipart bot export reads all consecutive DM parts, including more than ten', async t => {
+  const f = fixture();
+  const backup = { schemaVersion: 2, exportedAt: '2026-01-02T03:04:05.000Z', data: state };
+  const compressed = require('node:zlib').gzipSync(Buffer.from(JSON.stringify(backup)));
+  const total = 12;
+  const chunks = Array.from({ length: total }, (_, i) => compressed.subarray(
+    Math.floor(i * compressed.length / total), Math.floor((i + 1) * compressed.length / total)));
+  t.mock.method(global, 'fetch', async url => new Response(chunks[Number(new URL(url).pathname.split('/').at(-1)) - 1]));
+  const bot = '100000000000000099';
+  const messages = chunks.map((chunk, i) => {
+    const number = i + 1;
+    const attachment = { name: `xx-db.json.gz.part-${String(number).padStart(3, '0')}-of-012`,
+      url: `https://cdn.discordapp.com/attachments/1/2/${number}`, size: chunk.length };
+    return { id: String(300000000000000000n + BigInt(i)), author: { id: bot },
+      content: `Database backup part ${number}/${total}. Keep all parts together.`,
+      attachments: new Collection([['file', attachment]]) };
+  });
+  const source = messages[10];
+  let reads = 0;
+  f.message.client = { user: { id: bot } };
+  f.message.channel.messages = { fetch: async options => {
+    reads++;
+    assert.deepEqual(options, { around: source.id, limit: 25 });
+    return new Collection(messages.toReversed().map(message => [message.id, message]));
+  } };
+  f.message.reference = { messageId: source.id };
+  f.message.fetchReference = async () => source;
+  await dispatch({ ...f.message, guild: null, content: ',db read' });
+  assert.equal(reads, 1);
+  assert.deepEqual(JSON.parse(f.dms[2].files[0].attachment.toString()), backup);
+  assert.equal(fs.readFileSync(process.env.CONFIG_PATH, 'utf8'), original);
+  messages[4].content = 'not an export part';
+  await dispatch({ ...f.message, guild: null, content: ',db read' });
+  assert.match(f.replies.at(-1).content, /messages are missing or interrupted/);
+  assert.equal(f.dms.length, 3);
+});

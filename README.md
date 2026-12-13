@@ -61,7 +61,13 @@ On Railway, add a PostgreSQL service and set `DATABASE_URL` on the **bot service
 
 <!-- coderabbit-ai-generated-section:v1:f72addc3faf05496dee5814ecc534ec111e4419076996256b3321f20256151b8 -->
 
-Owner commands use the Discord application owner or team owner. Set `BOT_OWNER_ID` to explicitly override that with one Discord user ID or a comma-separated list. There is no built-in fallback account. On Railway, set this variable on the bot service and redeploy. Use `,help owner` in a server or DM to verify that the running bot recognizes your account and to see the private command list. Database commands remain unlisted in public help. `,db export` sends all bot data across all guilds, including AFK entries and extra persisted fields. It compresses large exports and sends numbered parts if needed. `,db read` sends a private summary, an XP spreadsheet with member IDs, totals and calculated levels, and a JSON copy of all fields. It reads the live database or a backup attached in DM without changing any data; the calculated levels use this bot's XP formula. Import the ID columns as text to prevent spreadsheet applications from rounding Discord IDs. It accepts JSON, gzip and up to 10 numbered parts attached together (128 MiB after decompression). Keep any larger backup parts together and reassemble them in numeric order for offline inspection.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:d5071e77e27c614ee5c8d6c857dea4211b45f04d2ff454256e9bc11483198002 -->
+
+Owner commands use the Discord application owner or team owner. Set `BOT_OWNER_ID` to explicitly override that with one Discord user ID or a comma-separated list. There is no built-in fallback account. On Railway, set this variable on the bot service and redeploy. Use `,help owner` in a server or DM to verify that the running bot recognizes your account and to see the private command list. Database commands remain unlisted in public help. `,db export` sends bot data across all guilds, including AFK entries and extra persisted fields. PostgreSQL exports also include a snapshot of the bot-managed tables. It compresses large exports and sends numbered parts if needed. `,db read` sends a private summary, an XP spreadsheet with member IDs, totals and calculated levels, and a JSON copy. It reads the live database or a backup attached in DM without changing any data; the calculated levels use this bot's XP formula. For a multipart backup sent by the bot, reply to any of its consecutive messages in DM with `,db read`; the bot collects up to 49 parts. It accepts up to 128 MiB after decompression. Import the ID columns as text to prevent spreadsheet applications from rounding Discord IDs.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 
@@ -224,7 +230,13 @@ Existing installations continue periodic role reconciliation until explicitly op
 <!-- /coderabbit-ai-generated:v1 -->
 - `,levelling cooldown <5–300>`; `,levelling config range <min> <max>` (1–1000); `config length <1–1000>`; `config duplicate <0–3600>` seconds; `config exclude channel|role <ID> on|off`; `config multiplier channel|role <ID> <0.1–10>` or `config multiplier boost <0.1–10>`. Use the full `,levelling config` prefix for each. Highest matching role multiplier × channel multiplier × booster multiplier; round once, minimum 1 XP.
 - `,levelreward mode stack|replace`: stack is the default. Replace keeps the highest eligible mapped role. Only configured reward IDs are managed. A confirmed sync preserves previous progress; routine awards do not backfill below the recovered floor. Rejoining restores the configured rewards. Reconciliation runs every five minutes, in batches, and after relevant Discord role events. Failed periodic attempts back off up to six hours.
-- `,rank [@member]`, `,lb` and `,leaderboard` show the active guild leaderboard; ties use ascending user ID. PostgreSQL ranking waits for roster verification. Pages are cached for three seconds. Former members are retained by default; `,levelling purge <days>` allows removal of XP after a verified absence (0 disables, PostgreSQL roster job). History is retained.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:b5e109979019fbb545c97ee73dd6e462bf8f932857f35b42d592aa691a0bb4f1 -->
+
+- `,rank [@member]` and `,xp [@member]` show a member’s level and XP; `,lb` and `,leaderboard` show the active guild leaderboard. Ties use ascending user ID. PostgreSQL ranking waits for roster verification. Pages are cached for three seconds. Former members are retained by default; `,levelling purge <days>` allows removal of XP after a verified absence (0 disables, PostgreSQL roster job). History is retained.
+
+<!-- /coderabbit-ai-generated:v1 -->
 <!-- coderabbit-ai-generated:v1 -->
 
 <!-- coderabbit-ai-generated-section:v1:e42824fe7e4fe484c35b2f40fad32f197cd9bef15b25a20cb1352328c20caabb -->
